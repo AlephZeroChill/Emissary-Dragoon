@@ -1504,4 +1504,7 @@ extern "C" bool BrawlMtx_TryPSMTXConcatArray(CpuContext* ctx) {
 extern "C" bool BrawlMtx_TryPSMTXInverse(CpuContext* ctx) {
     return g_mode == 0 && InverseNative(ctx);
 }
+extern "C" bool BrawlMtx_TryTan(CpuContext* ctx) {
+    return g_mode == 0 && TanNative(ctx);
+}
 #endif

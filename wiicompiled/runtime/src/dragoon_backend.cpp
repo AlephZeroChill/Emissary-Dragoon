@@ -58,6 +58,10 @@ static_assert((offsetof(CpuContext, dragoon_stop) - 7u) % 8u == 0u,
 static_assert(sizeof(CpuContext) <= 4096u,
               "CpuContext must fit within the first 4 KiB page of dragoon_sparse");
 
+#if !defined(__EMSCRIPTEN__)
+extern "C" const dragoon_interp_chain* dragoon_pplus_chains(size_t* out_count);
+#endif
+
 namespace DragoonBackend {
 namespace {
 
@@ -101,11 +105,27 @@ extern "C" bool BrawlMtx_TryPSMTXCopy(CpuContext* ctx);
 extern "C" bool BrawlMtx_TryPSMTXConcat(CpuContext* ctx);
 extern "C" bool BrawlMtx_TryPSMTXConcatArray(CpuContext* ctx);
 extern "C" bool BrawlMtx_TryPSMTXInverse(CpuContext* ctx);
+extern "C" bool BrawlMtx_TryTan(CpuContext* ctx);
 extern "C" bool AXFXReverbHiExpCallback_TryInline(CpuContext* ctx);
 extern "C" bool AXFXDelayCallback_TryInline(CpuContext* ctx);
 extern "C" bool G3dCalc_TryMemcpy(CpuContext* ctx);
 extern "C" bool G3dCalc_TryFillMem(CpuContext* ctx);
 extern "C" bool G3dCalc_TryMtx44Copy(CpuContext* ctx);
+extern "C" bool G3dCalc_TryKeyFVS32(CpuContext* ctx);
+extern "C" bool G3dCalc_TryKeyFVS48(CpuContext* ctx);
+extern "C" bool G3dCalc_TryKeyFVS96(CpuContext* ctx);
+extern "C" bool G3dCalc_TryCameraMtx(CpuContext* ctx);
+extern "C" bool G3dCalc_TryLightSettingCopy(CpuContext* ctx);
+extern "C" bool G3dCalc_TryLightSlot(CpuContext* ctx);
+extern "C" bool G3dCalc_TryEnvTexMtx(CpuContext* ctx);
+extern "C" bool GameNat_TryQsFromMatrix(CpuContext* ctx);
+extern "C" bool GameNat_TryQsSetMul(CpuContext* ctx);
+extern "C" bool GameNat_TryQsToMatrix(CpuContext* ctx);
+extern "C" bool GameNat_TrySyncModelSpace(CpuContext* ctx);
+extern "C" bool GameNat_TryIeeeSqrt(CpuContext* ctx);
+extern "C" bool GameNat_TryQsSetInverse(CpuContext* ctx);
+extern "C" bool GameNat_TryQsMulInverseMul(CpuContext* ctx);
+extern "C" bool GameNat_TryMtScale(CpuContext* ctx);
 extern "C" int32_t OS__DisableInterrupts_HLE();
 extern "C" int32_t OS__EnableInterrupts_HLE();
 extern "C" int32_t OS__RestoreInterrupts_HLE(int32_t level);
@@ -2096,6 +2116,46 @@ uint64_t DragoonMtxInlineHook(void*, void* state, uint64_t) {
     return c.lr;
 }
 
+template <uint32_t Addr, bool (*TryFn)(CpuContext*), bool ReadF1, bool WriteF1, bool DupF1Ps1, bool WriteF2,
+          bool SyncCr0, bool SyncXerCa, bool ReadF29_31 = false>
+uint64_t DragoonFpLeafInlineHook(void*, void* state, uint64_t) {
+    static const int guard = FindGuardedFunctionIndex(Addr);
+    if (guard >= 0 && g_mkwGuestCodePatched[guard] != 0) [[unlikely]] {
+        return DRAGOON_ORIGINAL;
+    }
+    auto& c = *static_cast<CpuContext*>(state);
+    if constexpr (ReadF1) {
+        c.fpr[1].d = c.dragoon_fpr[1][0];
+    }
+    if constexpr (ReadF29_31) {
+        c.fpr[29].d = c.dragoon_fpr[29][0];
+        c.fpr[30].d = c.dragoon_fpr[30][0];
+        c.fpr[31].d = c.dragoon_fpr[31][0];
+    }
+    if (!TryFn(&c)) [[unlikely]] {
+        return DRAGOON_ORIGINAL;
+    }
+    if constexpr (WriteF1) {
+        c.dragoon_fpr[1][0] = c.fpr[1].d;
+        if constexpr (DupF1Ps1) {
+            c.dragoon_fpr[1][1] = c.fpr[1].d;
+        }
+        c.dragoon_fpr_shadow[1] = c.fpr[1].raw;
+    }
+    if constexpr (WriteF2) {
+        c.dragoon_fpr[2][0] = c.fpr[2].d;
+        c.dragoon_fpr[2][1] = c.fpr[2].d;
+        c.dragoon_fpr_shadow[2] = c.fpr[2].raw;
+    }
+    if constexpr (SyncXerCa) {
+        c.dragoon_ca = (c.xer >> 29) & 1u;
+    }
+    if constexpr (SyncCr0) {
+        c.dragoon_cr[0] = dragoon_ppc_from_field(PpcCrvNibble(c.crv[0]));
+    }
+    return c.lr;
+}
+
 // Fast inline path for uncontended OSLockMutex (0x801DEBB4) and OSUnlockMutex (0x801DEC90).
 // Contended cases fall back to guest code (which calls OSSleepThread / OSWakeupThread HLEs).
 uint64_t DragoonOsLockMutexHook(void* user, void* state, uint64_t) {
@@ -2233,6 +2293,7 @@ void Initialize() {
     }
 
     g_diag = (std::getenv("BRAWL_DRAGOON_DIAG") != nullptr) || (std::getenv("BRAWL_DRAGOON_STATS") != nullptr);
+    const bool useInterp = (std::getenv("BRAWL_DRAGOON_INTERP") != nullptr);
 
     dragoon_options opts{};
     opts.layout.cycles = static_cast<int32_t>(offsetof(CpuContext, dragoon_cycles));
@@ -2275,7 +2336,7 @@ void Initialize() {
     g_guardedStart = nullptr;
     g_guardedLow = 0;
 #if defined(__linux__)
-    if (std::getenv("BRAWL_DRAGOON_NO_GUARDED") == nullptr) {
+    if (!useInterp && std::getenv("BRAWL_DRAGOON_NO_GUARDED") == nullptr) {
         const auto& fds = Memory::GetDragoonBackingFds();
         if (fds.mem1Data >= 0 && fds.mem1Dirty >= 0 && fds.mem2Data >= 0 && fds.mem2Dirty >= 0 && fds.lcData >= 0) {
             g_guarded = dragoon_guarded_new(0x20000000u, 0x80000000u);
@@ -2371,9 +2432,27 @@ void Initialize() {
     mem.low = g_guardedLow;
 
     const dragoon_compute estimates[2] = {DragoonFres, DragoonFrsqrte};
-    g_engine = dragoon_ppc_memory_new(&opts, &regs, estimates, &mem);
+    if (useInterp) {
+        const dragoon_fast_window lcWindow{0xE0000000u, 0x00040000u, 0x20000000};
+        size_t chainCount = 0;
+        const dragoon_interp_chain* chains = nullptr;
+#if !defined(__EMSCRIPTEN__)
+        if (std::getenv("BRAWL_DRAGOON_NO_CHAINS") == nullptr) {
+            chains = dragoon_pplus_chains(&chainCount);
+        }
+#endif
+        const dragoon_interp_options interpOpts{
+            (std::getenv("BRAWL_DRAGOON_NO_LC_FAST") == nullptr) ? &lcWindow : nullptr,
+            chains,
+            chainCount,
+        };
+        g_engine = dragoon_ppc_interp_memory_new_ex(&opts, &regs, estimates, &mem, &interpOpts);
+    } else {
+        g_engine = dragoon_ppc_memory_new(&opts, &regs, estimates, &mem);
+    }
     if (!g_engine) {
-        throw std::runtime_error("[dragoon] dragoon_ppc_memory_new failed");
+        throw std::runtime_error(useInterp ? "[dragoon] dragoon_ppc_interp_memory_new_ex failed"
+                                           : "[dragoon] dragoon_ppc_memory_new failed");
     }
 
     dragoon_hook_stop(g_engine, kReturnSentinel, kReasonReturn);
@@ -2507,6 +2586,69 @@ void Initialize() {
         dragoon_hook_call(g_engine, 0x80004388u, DragoonMtxInlineHook<0x80004388u, G3dCalc_TryFillMem, false, false>, nullptr);
         dragoon_hook_call(g_engine, 0x80162C04u, DragoonMtxInlineHook<0x80162C04u, G3dCalc_TryMtx44Copy, false, false>, nullptr);
         inlineHooks += 3u;
+    }
+
+    // Extra HLEs (CHR keyframe readers, Havok/Brawl game natives, fdlibm sqrt/tan, camera/light
+    // helpers): left unhooked for the fast x86-64 JIT, high-ROI under the interpreter.
+    const bool enableInterpHles =
+        (useInterp && std::getenv("BRAWL_DRAGOON_NO_INTERP_HLES") == nullptr) ||
+        (std::getenv("BRAWL_DRAGOON_INTERP_HLES") != nullptr);
+    if (enableInterpHles) {
+        if (!noG3dCalc) {
+            dragoon_hook_call(g_engine, 0x801943DCu,
+                              DragoonFpLeafInlineHook<0x801943DCu, G3dCalc_TryKeyFVS32, true, true, true, false, false, false>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x8019426Cu,
+                              DragoonFpLeafInlineHook<0x8019426Cu, G3dCalc_TryKeyFVS48, true, true, true, false, false, false>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x80194140u,
+                              DragoonFpLeafInlineHook<0x80194140u, G3dCalc_TryKeyFVS96, true, true, true, false, false, false>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x801A7DBCu,
+                              DragoonMtxInlineHook<0x801A7DBCu, G3dCalc_TryCameraMtx, false, false>, nullptr);
+            dragoon_hook_call(g_engine, 0x801B6708u,
+                              DragoonFpLeafInlineHook<0x801B6708u, G3dCalc_TryLightSettingCopy, false, true, false, false, false, false>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x801A0DD8u,
+                              DragoonMtxInlineHook<0x801A0DD8u, G3dCalc_TryLightSlot, false, false>, nullptr);
+            dragoon_hook_call(g_engine, 0x801A7FC8u,
+                              DragoonFpLeafInlineHook<0x801A7FC8u, G3dCalc_TryEnvTexMtx, false, true, true, true, false, false>,
+                              nullptr);
+            inlineHooks += 7u;
+        }
+        if (!noMtx) {
+            dragoon_hook_call(g_engine, 0x80400AB8u,
+                              DragoonFpLeafInlineHook<0x80400AB8u, BrawlMtx_TryTan, true, true, false, false, false, false>,
+                              nullptr);
+            inlineHooks += 1u;
+        }
+        if (std::getenv("BRAWL_DRAGOON_NO_GAME_NATIVES") == nullptr) {
+            dragoon_hook_call(g_engine, 0x80284F2Cu,
+                              DragoonFpLeafInlineHook<0x80284F2Cu, GameNat_TryQsFromMatrix, false, true, true, true, true, true>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x8028526Cu,
+                              DragoonFpLeafInlineHook<0x8028526Cu, GameNat_TryQsSetMul, false, true, true, true, false, false>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x80284DB0u,
+                              DragoonFpLeafInlineHook<0x80284DB0u, GameNat_TryQsToMatrix, false, true, true, true, false, true>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x8032EB5Cu,
+                              DragoonFpLeafInlineHook<0x8032EB5Cu, GameNat_TrySyncModelSpace, false, true, true, true, false, false>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x80400B48u,
+                              DragoonFpLeafInlineHook<0x80400B48u, GameNat_TryIeeeSqrt, true, true, false, false, false, false>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x80284FECu,
+                              DragoonFpLeafInlineHook<0x80284FECu, GameNat_TryQsSetInverse, false, true, true, true, false, false>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x802855F0u,
+                              DragoonFpLeafInlineHook<0x802855F0u, GameNat_TryQsMulInverseMul, false, true, true, true, false, true>,
+                              nullptr);
+            dragoon_hook_call(g_engine, 0x8003E6DCu,
+                              DragoonFpLeafInlineHook<0x8003E6DCu, GameNat_TryMtScale, false, true, true, true, false, false, true>,
+                              nullptr);
+            inlineHooks += 8u;
+        }
     }
 
     if (std::getenv("BRAWL_DRAGOON_SEEN") != nullptr) {

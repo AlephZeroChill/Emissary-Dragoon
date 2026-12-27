@@ -518,11 +518,10 @@ if(NOT MKW_JIT)
 endif()
 if(MKW_DRAGOON)
     # Static-recomp-only subsystems: GuestCodePatch guard table (Dragoon tracks dirty code lines
-    # directly), cvt_fp2unsigned (Dragoon preserves ps0/ps1 separately), and game_natives (EABI-only).
+    # directly) and cvt_fp2unsigned (Dragoon preserves ps0/ps1 separately).
     list(REMOVE_ITEM SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/src/guest_code_patch.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/hle/cvt_fp2unsigned.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/hle/game_natives.cpp")
+        "${CMAKE_CURRENT_LIST_DIR}/src/hle/cvt_fp2unsigned.cpp")
     if(NOT BRAWL_ONLINE_ROOT)
         list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/brawl_online_core.cpp")
     endif()
@@ -535,6 +534,14 @@ if(MKW_DRAGOON)
         SKIP_PRECOMPILE_HEADERS ON)
     set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/dragoon_backend.cpp" APPEND PROPERTY
         COMPILE_OPTIONS "${MKW_TRANSLATED_PPC_FP_OPTIONS}")
+    if(NOT MKW_PLATFORM_WASM)
+        list(APPEND SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/dragoon_pplus_ops.c")
+        set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/dragoon_pplus_ops.c" PROPERTIES
+            SKIP_UNITY_BUILD_INCLUSION ON
+            SKIP_PRECOMPILE_HEADERS ON
+            INCLUDE_DIRECTORIES "${DRAGOON_DIR}/crates/dragoon-capi/include;${DRAGOON_DIR}/crates/dragoon-interp/include;${DRAGOON_DIR}/crates/dragoon-interp/c"
+            COMPILE_OPTIONS "-O3;-std=c11;-fno-math-errno;-fno-trapping-math;-fno-strict-aliasing")
+    endif()
 else()
     list(REMOVE_ITEM SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/src/dragoon_backend.cpp"

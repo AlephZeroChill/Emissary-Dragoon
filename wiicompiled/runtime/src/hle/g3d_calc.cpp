@@ -2452,6 +2452,41 @@ extern "C" bool G3dCalc_TryFillMem(CpuContext* ctx) {
 extern "C" bool G3dCalc_TryMtx44Copy(CpuContext* ctx) {
     return g3dcalc::Config().mode == 1 && g3dcalc::Mtx44CopyNative(ctx);
 }
+extern "C" bool G3dCalc_TryKeyFVS32(CpuContext* ctx) {
+    return g3dcalc::Config().mode == 1 && !g3dcalc::Config().off[g3dcalc::kKeyFVS32] && g3dcalc::KeyFVS32Native(ctx);
+}
+extern "C" bool G3dCalc_TryKeyFVS48(CpuContext* ctx) {
+    return g3dcalc::Config().mode == 1 && !g3dcalc::Config().off[g3dcalc::kKeyFVS48] && g3dcalc::KeyFVS48Native(ctx);
+}
+extern "C" bool G3dCalc_TryKeyFVS96(CpuContext* ctx) {
+    return g3dcalc::Config().mode == 1 && !g3dcalc::Config().off[g3dcalc::kKeyFVS96] && g3dcalc::KeyFVS96Native(ctx);
+}
+extern "C" bool G3dCalc_TryCameraMtx(CpuContext* ctx) {
+    if (g3dcalc::Config().mode != 1 || g3dcalc::Config().off[g3dcalc::kCameraMtx]) return false;
+    // Stay strictly pure-leaf: decline if the camera is dirty and needs UpdateCameraMtx.
+    if (ctx->gpr[4] != 0) {
+        const uint32_t cam = g3dcalc::GuestLoad32(ctx->gpr[3]);
+        if (cam != 0 && (g3dcalc::GuestLoad32(cam + 0x70u) & 8u) == 0) return false;
+    }
+    return g3dcalc::CameraMtxNative(ctx);
+}
+extern "C" bool G3dCalc_TryLightSettingCopy(CpuContext* ctx) {
+    return g3dcalc::Config().mode == 1 && !g3dcalc::Config().off[g3dcalc::kLightSettingCopy] &&
+           g3dcalc::LightSettingCopyNative(ctx);
+}
+extern "C" bool G3dCalc_TryLightSlot(CpuContext* ctx) {
+    if (g3dcalc::Config().mode != 1 || g3dcalc::Config().off[g3dcalc::kLightSlot]) return false;
+    // Stay strictly pure-leaf: decline when slot == currentSlot (needs memcmp call).
+    const int32_t slot = static_cast<int32_t>(ctx->gpr[4]);
+    if (slot >= 0 && slot < 32 &&
+        static_cast<int32_t>(g3dcalc::GuestLoad32(g3dcalc::kLightState + 4u)) == slot) {
+        return false;
+    }
+    return g3dcalc::LightSlotNative(ctx);
+}
+extern "C" bool G3dCalc_TryEnvTexMtx(CpuContext* ctx) {
+    return g3dcalc::Config().mode == 1 && !g3dcalc::Config().off[g3dcalc::kEnvTexMtx] && g3dcalc::EnvTexMtxNative(ctx);
+}
 #endif
 
 // The fps log's window line (vi.cpp NSMBW_LOG_FPS, through G3dNativeLogStats): per native, calls per frame and how
