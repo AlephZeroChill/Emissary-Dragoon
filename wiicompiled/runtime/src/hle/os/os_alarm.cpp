@@ -16,8 +16,10 @@
 #include "generated/RuntimeConfig.h"
 #include "os_internal.h"
 
+#if !MKW_DRAGOON
 extern "C" void func_801E1BB8(CpuContext* ctx);
 extern "C" void func_801D66A8(CpuContext* ctx);
+#endif
 
 // ============================================================================
 // Alarm queue helpers
@@ -243,7 +245,11 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
                     cpu->gpr[5] = 0;
                     cpu->gpr[6] = 0;
                     cpu->gpr[7] = handler;
+#if MKW_DRAGOON
+                    InvokeIndirectCpu(0x801D66A8u, cpu);
+#else
                     func_801D66A8(cpu);
+#endif
                 }
 
                 if (handler != 0) {
@@ -483,7 +489,11 @@ extern "C" void OS__SetPeriodicAlarm_HLE(CpuContext* ctx)
 
     cpu->gpr[3] = startHi;
     cpu->gpr[4] = startLo;
+#if MKW_DRAGOON
+    InvokeIndirectCpu(0x801E1BB8u, cpu);
+#else
     func_801E1BB8(cpu);
+#endif
     Memory::Write32(alarm + 0x20u, cpu->gpr[3]);
     Memory::Write32(alarm + 0x24u, cpu->gpr[4]);
 
@@ -491,7 +501,11 @@ extern "C" void OS__SetPeriodicAlarm_HLE(CpuContext* ctx)
     cpu->gpr[5] = 0;
     cpu->gpr[6] = 0;
     cpu->gpr[7] = handler;
+#if MKW_DRAGOON
+    InvokeIndirectCpu(0x801D66A8u, cpu);
+#else
     func_801D66A8(cpu);
+#endif
 
     cpu->gpr[3] = static_cast<uint32_t>(OS__RestoreInterrupts_HLE(level));
 }

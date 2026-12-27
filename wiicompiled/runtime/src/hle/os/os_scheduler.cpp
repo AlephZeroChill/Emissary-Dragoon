@@ -137,7 +137,7 @@ static void TryInvokeSwitchCallback(uint32_t oldCtx, uint32_t newCtx, CpuContext
             return;
         }
 
-        if (TranslatedFunctionRegistry::FindByAddressPtr(callbackAddr)) {
+        if (IsCallableGuestAddress(callbackAddr)) {
             CpuContext* ctx = cpu ? cpu : &GetPersistentCpuContext();
             ctx->gpr[3] = oldCtx;
             ctx->gpr[4] = newCtx;
@@ -155,7 +155,9 @@ static void TryInvokeSwitchCallback(uint32_t oldCtx, uint32_t newCtx, CpuContext
 
 // Forward declare for SelectThread to use
 extern "C" void OS__SetCurrentContext_HLE(uint32_t contextAddr);
+#if !MKW_DRAGOON
 extern "C" void func_801D8034(CpuContext* ctx);
+#endif
 
 // ============================================================================
 // SelectThread HLE - Thread Scheduler (Fiber-Aware)
@@ -236,7 +238,11 @@ extern "C" void SelectThread_HLE(CpuContext* ctx)
             const uint16_t modeFlags = ::Memory::Read16(runningContext + 0x1A2u);
             if ((modeFlags & 0x0002u) == 0) {
                 cpu->gpr[3] = runningContext;
+#if MKW_DRAGOON
+                InvokeIndirectCpu(0x801D8034u, cpu);
+#else
                 func_801D8034(cpu);
+#endif
                 if (cpu->gpr[3] != 0) {
                     cpu->gpr[3] = 0;
                     return;

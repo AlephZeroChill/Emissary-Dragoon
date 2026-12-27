@@ -275,10 +275,26 @@ extern "C" void LCQueueWait_HLE_801a1988(CpuContext*)
     // Synchronous HLE copy completes immediately.
 }
 
+#if MKW_DRAGOON
+extern "C" void ICInvalidateRange_Dragoon_HLE(CpuContext* ctx) {
+    if (ctx && ctx->gpr[4] != 0u) {
+        DragoonBackend::CheckCode(ctx->gpr[3], ctx->gpr[4]);
+    }
+}
+extern "C" void ICFlashInvalidate_Dragoon_HLE(CpuContext*) {
+    DragoonBackend::Flush();
+}
+#endif
+
 PPC_NATIVE_OVERRIDE_VOID(801d76a8, Cache_Maintenance_Stub, (), ()); // DCEnable
 PPC_NATIVE_OVERRIDE_VOID(801d77a0, DCZeroRange_HLE, (CpuContext* ctx), (ctx)); // DCZeroRange
+#if MKW_DRAGOON
+PPC_NATIVE_OVERRIDE_VOID(801d77cc, ICInvalidateRange_Dragoon_HLE, (CpuContext* ctx), (ctx)); // ICInvalidateRange
+PPC_NATIVE_OVERRIDE_VOID(801d7800, ICFlashInvalidate_Dragoon_HLE, (CpuContext* ctx), (ctx)); // ICFlashInvalidate
+#else
 PPC_NATIVE_OVERRIDE_VOID(801d77cc, Cache_Maintenance_Stub, (), ()); // ICInvalidateRange
 PPC_NATIVE_OVERRIDE_VOID(801d7800, Cache_Maintenance_Stub, (), ()); // ICFlashInvalidate
+#endif
 PPC_NATIVE_OVERRIDE_VOID(801d7810, Cache_Maintenance_Stub, (), ()); // ICEnable
 PPC_NATIVE_OVERRIDE_VOID(801d7928, Cache_Maintenance_Stub, (), ()); // LCDisable
 PPC_NATIVE_OVERRIDE_VOID(801d7c40, Cache_Maintenance_Stub, (), ()); // OS____CacheInit

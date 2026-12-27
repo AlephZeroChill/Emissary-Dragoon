@@ -100,11 +100,13 @@ if(MKW_LEAN_MEMORY AND MKW_FLAT_MEMORY)
     message(FATAL_ERROR "MKW_LEAN_MEMORY replaces MKW_FLAT_MEMORY: configure with -DMKW_FLAT_MEMORY=OFF")
 endif()
 
+option(MKW_DRAGOON "Run guest PowerPC code through Dragoon instead of static recompilation" ON)
+
 # MKW_JIT (src/jit, docs/jit-design.md): guest code with no translation (Gecko code, plugins, patched functions) is
 # compiled to host code at run time instead of interpreted. x86-64 on Linux and Windows, with lean memory (the compiled
 # code addresses guest memory through the window base). BRAWL_JIT=0 turns it off at run time, -DMKW_JIT=OFF at build
-# time.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" AND (MKW_PLATFORM_WINDOWS OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+# time. Disabled when MKW_DRAGOON=ON because Dragoon compiles all guest code itself.
+if(NOT MKW_DRAGOON AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" AND (MKW_PLATFORM_WINDOWS OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         AND MKW_LEAN_MEMORY)
     set(MKW_JIT_DEFAULT ON)
     set(MKW_JIT_SUPPORTED TRUE)
@@ -113,6 +115,9 @@ else()
     set(MKW_JIT_SUPPORTED FALSE)
 endif()
 option(MKW_JIT "Compile untranslated guest code to host code at run time" ${MKW_JIT_DEFAULT})
+if(MKW_DRAGOON AND MKW_JIT)
+    set(MKW_JIT OFF CACHE BOOL "Compile untranslated guest code to host code at run time" FORCE)
+endif()
 if(MKW_JIT AND NOT MKW_JIT_SUPPORTED)
     message(FATAL_ERROR "MKW_JIT needs an x86-64 host running Linux or Windows, with MKW_LEAN_MEMORY=ON "
                         "(here: ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}, MKW_LEAN_MEMORY=${MKW_LEAN_MEMORY}). "
@@ -165,6 +170,31 @@ include("${CMAKE_CURRENT_LIST_DIR}/cmake/Layout.cmake")
 set(MKW_PROJECT_COMPILE_DEFINITIONS NOMINMAX MKW_FLAT_MEMORY=$<BOOL:${MKW_FLAT_MEMORY}>)
 if(MKW_LEAN_MEMORY)
     list(APPEND MKW_PROJECT_COMPILE_DEFINITIONS MKW_LEAN_MEMORY=1)
+endif()
+if(MKW_DRAGOON)
+    list(APPEND MKW_PROJECT_COMPILE_DEFINITIONS MKW_DRAGOON=1)
+    set(DRAGOON_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../dragoon" CACHE PATH "The Dragoon repository")
+    if(NOT EXISTS "${DRAGOON_DIR}/crates/dragoon-capi/include/dragoon.h")
+        message(FATAL_ERROR "MKW_DRAGOON=ON requires DRAGOON_DIR pointing at the Dragoon repository (checked: ${DRAGOON_DIR})")
+    endif()
+    find_program(CARGO_EXECUTABLE cargo REQUIRED)
+    set(DRAGOON_TARGET "${CMAKE_BINARY_DIR}/dragoon")
+    set(DRAGOON_LIBRARY "${DRAGOON_TARGET}/release/libdragoon_capi.a")
+    add_custom_target(dragoon_build
+        COMMAND ${CARGO_EXECUTABLE} build --quiet --release --package dragoon-capi --target-dir ${DRAGOON_TARGET}
+        WORKING_DIRECTORY ${DRAGOON_DIR}
+        BYPRODUCTS ${DRAGOON_LIBRARY}
+        COMMENT "Building Dragoon (dragoon-capi)")
+    add_library(dragoon STATIC IMPORTED GLOBAL)
+    set_target_properties(dragoon PROPERTIES
+        IMPORTED_LOCATION ${DRAGOON_LIBRARY}
+        INTERFACE_INCLUDE_DIRECTORIES ${DRAGOON_DIR}/crates/dragoon-capi/include)
+    if(MKW_PLATFORM_WINDOWS)
+        set_target_properties(dragoon PROPERTIES INTERFACE_LINK_LIBRARIES "ws2_32;userenv;ntdll;bcrypt")
+    elseif(MKW_PLATFORM_LINUX)
+        set_target_properties(dragoon PROPERTIES INTERFACE_LINK_LIBRARIES "dl;pthread;m")
+    endif()
+    add_dependencies(dragoon dragoon_build)
 endif()
 if(MKW_JIT)
     list(APPEND MKW_PROJECT_COMPILE_DEFINITIONS MKW_JIT=1)
@@ -480,6 +510,36 @@ set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/display_timing_macos.
 if(NOT MKW_JIT)
     file(GLOB MKW_JIT_UNUSED_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/src/jit/*.cpp")
     list(REMOVE_ITEM SOURCES ${MKW_JIT_UNUSED_SOURCES})
+endif()
+if(MKW_DRAGOON)
+    # Static-recomp-only native bodies (wrap func_XXXXXXXX_body) and the static-recomp code-patch guard table.
+    # Dragoon executes the guest PowerPC code for these directly and provides its own runtime glue.
+    list(REMOVE_ITEM SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/src/guest_code_patch.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/hle/audio/axfx_native.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/hle/cvt_fp2unsigned.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/hle/g3d_calc.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/hle/g3d_native.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/hle/game_natives.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/hle/gecko_handler.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/hle/mtx.cpp")
+    if(NOT BRAWL_ONLINE_ROOT)
+        list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/brawl_online_core.cpp")
+    endif()
+    set_source_files_properties(
+        "${CMAKE_CURRENT_LIST_DIR}/src/dragoon_backend.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/dol_loader.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/dragoon_runtime_glue.cpp"
+        PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION ON
+        SKIP_PRECOMPILE_HEADERS ON)
+    set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/dragoon_backend.cpp" APPEND PROPERTY
+        COMPILE_OPTIONS "${MKW_TRANSLATED_PPC_FP_OPTIONS}")
+else()
+    list(REMOVE_ITEM SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/src/dragoon_backend.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/dol_loader.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/dragoon_runtime_glue.cpp")
 endif()
 if(NOT MKW_FLAT_MEMORY)
     list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/guest_flat_memory.cpp")
@@ -1062,6 +1122,23 @@ endif()
 # this one manifest keeps configure independent of the 28k generated function
 # files and of per-function source files.
 if(MKW_BUILD_PRODUCTS)
+    if(MKW_DRAGOON)
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dragoon-config/generated/RuntimeConfig.h"
+            CONTENT "#pragma once\n#include <cstdint>\nnamespace RuntimeConfig {\ninline constexpr uint32_t SDA1_BASE = 0x805A4420u;\ninline constexpr uint32_t SDA2_BASE = 0x805A9320u;\n}\n")
+        # Embed Gecko codehandler.bin (2,736 bytes) so dol_loader can place it at 0x80001800 without external files.
+        set(MKW_GECKO_HANDLER_BIN "${CMAKE_CURRENT_LIST_DIR}/../projects/brawl/gecko/codehandler.bin")
+        if(EXISTS "${MKW_GECKO_HANDLER_BIN}")
+            file(READ "${MKW_GECKO_HANDLER_BIN}" _gecko_hex HEX)
+            string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1, " _gecko_bytes "${_gecko_hex}")
+            file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dragoon-config/generated/gecko_codehandler_data.inc"
+                "// Generated from projects/brawl/gecko/codehandler.bin\nstatic constexpr uint8_t kGeckoCodeHandlerBin[] = { ${_gecko_bytes} };\n")
+        else()
+            file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dragoon-config/generated/gecko_codehandler_data.inc"
+                "static constexpr uint8_t kGeckoCodeHandlerBin[] = { 0 };\n")
+        endif()
+        set(MKW_RUNTIME_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+        include("${CMAKE_CURRENT_LIST_DIR}/cmake/PublicProducts.cmake")
+    else()
     set(MKW_TRANSLATED_SHARD_MANIFEST
         "${CMAKE_CURRENT_LIST_DIR}/../generated/build_shards/shards.cmake"
         CACHE FILEPATH "Translator-owned aggregate shard manifest")
@@ -1082,6 +1159,7 @@ if(MKW_BUILD_PRODUCTS)
 
     set(MKW_RUNTIME_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}")
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/PublicProducts.cmake")
+    endif()
 else()
     if(MKW_PLATFORM_MACOS)
         # Compile-only audit of native runtime sources. It deliberately avoids

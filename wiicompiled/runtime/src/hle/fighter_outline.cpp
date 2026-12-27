@@ -52,6 +52,7 @@ template <void (*Body)(CpuContext*), uint8_t Pass = 0> void DrawModel(CpuContext
 }
 } // namespace FighterOutline
 
+#if !MKW_DRAGOON
 extern "C" void func_801AE668_body(CpuContext* ctx);
 extern "C" void func_801B21E8_body(CpuContext* ctx);
 extern "C" void func_801B1F50_body(CpuContext* ctx);
@@ -65,3 +66,4 @@ MKW_NATIVE_BODY(0x801B1F50u, OutlineDrawOpaque);
 void OutlineDrawOpaque(CpuContext* ctx) { FighterOutline::DrawModel<func_801B1F50_body, 1>(ctx); }
 MKW_NATIVE_BODY(0x801B2078u, OutlineDrawTranslucent);
 void OutlineDrawTranslucent(CpuContext* ctx) { FighterOutline::DrawModel<func_801B2078_body, 2>(ctx); }
+#endif

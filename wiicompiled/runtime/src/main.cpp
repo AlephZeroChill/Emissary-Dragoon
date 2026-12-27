@@ -85,6 +85,9 @@ extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint
 #include "game_folder.h"
 #include "nand_path.h"
 #include "abi_bridge.h"
+#if MKW_DRAGOON
+#include "dragoon_backend.h"
+#endif
 #include "guest_flat_memory.h"
 #include "fault_report.h"
 #include "gx_guest_write.h"
@@ -1201,6 +1204,13 @@ void RuntimeAuroraLogCallback(AuroraLogLevel level, const char* module,
 }
 
 const TranslatedFunctionInfo* ResolveEntry() {
+#if MKW_DRAGOON
+    static TranslatedFunctionInfo dragoonEntry;
+    dragoonEntry.address = DragoonBackend::DolEntryPoint();
+    dragoonEntry.name = "__start";
+    dragoonEntry.kind = FunctionKind::BaseTranslated;
+    return &dragoonEntry;
+#else
     const auto* entry = TranslatedFunctionRegistry::FindByAddressPtr(kDefaultEntryAddress);
     if (!entry) {
         std::ostringstream oss;
@@ -1208,6 +1218,7 @@ const TranslatedFunctionInfo* ResolveEntry() {
         throw std::runtime_error(oss.str());
     }
     return entry;
+#endif
 }
 
 void SeedCpuContext(CpuContext& cpu) {
@@ -1661,6 +1672,9 @@ int RuntimeMain(int argc, char** argv) {
         }
         SystemBridge::Initialize();
         TranslatedFunctionRegistry::Finalize();
+#if MKW_DRAGOON
+        DragoonBackend::Initialize();
+#endif
 
         // Initialize Aurora (graphics backend)
         // We use auto backend (or specific if needed) and set a default window size.
@@ -1912,6 +1926,10 @@ int RuntimeMain(int argc, char** argv) {
         GuestCodePatch::InterpretFromEnvironment();
         // Brawl Online's core (BRAWL_ONLINE_CORE): its settings, logs and online start before the game.
         BrawlOnlineCore::Start();
+#if MKW_DRAGOON
+        DragoonBackend::SyncRuntimeHooks();
+        DragoonBackend::SyncOutlineHooks();
+#endif
         InitializePersistentCpuContext();
         auto& cpu = GetPersistentCpuContext();
         SeedCpuContext(cpu);
@@ -1943,6 +1961,9 @@ int RuntimeMain(int argc, char** argv) {
         
         // Shutdown fiber system
         Fiber::GuestFiberManager::Shutdown();
+#if MKW_DRAGOON
+        DragoonBackend::Shutdown();
+#endif
         WindowPlacementPersistence::Flush(true);
         aurora_shutdown();
         DiscordPresence::Shutdown();

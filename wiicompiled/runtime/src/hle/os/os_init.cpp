@@ -18,6 +18,7 @@
 #include "runtime_log.h"
 #include "system_bridge.h"
 
+#if !MKW_DRAGOON
 extern "C" void func_801E0480(CpuContext* ctx);
 
 extern "C" void OSInitAlarm_RecompModLateInit_HLE(CpuContext* ctx) {
@@ -25,6 +26,7 @@ extern "C" void OSInitAlarm_RecompModLateInit_HLE(CpuContext* ctx) {
 }
 
 REGISTER_NATIVE_FUNCTION_AS(0x801E0480, OSInitAlarm_RecompModLateInit_HLE, "OSInitAlarm_RecompModLateInit_HLE");
+#endif
 
 
 

@@ -56,6 +56,31 @@ struct CpuContext {
     uint32_t srr0;      // Save/Restore Register 0
     uint32_t srr1;      // Save/Restore Register 1
     uint32_t msr;       // Machine State Register
+
+#if MKW_DRAGOON
+    // Dragoon PowerPC engine state embedded directly in CpuContext so every guest fiber and
+    // save state carries its own dual-double FPRs, CR fields, reservation, and execution slots.
+    alignas(8) double dragoon_fpr[32][2];
+    alignas(8) uint64_t dragoon_fpr_shadow[32];  // last scalar fpr[i].raw synced with dragoon_fpr[i][0]
+    alignas(8) uint64_t dragoon_cr[8];
+    uint32_t dragoon_ca;
+    uint32_t dragoon_reserve;
+    uint32_t dragoon_reserved;
+    uint32_t dragoon_irq_pending;
+    uint64_t dragoon_cycles;
+    uint64_t dragoon_deadline;
+    uint64_t dragoon_pc;
+    uint64_t dragoon_next;
+    // With uncounted=true and calls!=0, Dragoon uses the 7 bytes before dragoon_stop together
+    // with dragoon_stop as an 8-byte aligned stack-limit word.
+    alignas(8) uint8_t dragoon_stop_pad[7];
+    uint8_t dragoon_stop;
+    uint64_t* dragoon_table;
+    uint8_t* dragoon_memory;
+    uint64_t dragoon_calls;
+    uint8_t* dragoon_pipe_cur;
+    uint8_t* dragoon_pipe_end;
+#endif
 };
 
 // The packed 32-bit CR (mfcr's value, cr0 in the top nibble), and setting all eight fields from one.

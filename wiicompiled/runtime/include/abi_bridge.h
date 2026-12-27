@@ -19,6 +19,11 @@
 #include <sstream>
 #include <tuple>
 #include <type_traits>
+#include <vector>
+
+#if MKW_DRAGOON
+#include "dragoon_backend.h"
+#endif
 
 inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx);
 
@@ -408,6 +413,7 @@ public:
     // Look up a registered function by host (native) address.
     // This enables stack trace symbolication for translated functions.
     static std::optional<TranslatedFunctionInfo> FindByHostAddress(uintptr_t hostAddr);
+    static std::vector<const TranslatedFunctionInfo*> AllRegisteredNatives();
 
 private:
     // Memo miss: resolve against the header-inline generated table first; only dynamically
@@ -434,6 +440,16 @@ private:
     // release publication, so a pre-finalization miss can never poison them.
     inline static std::atomic_bool lookupPublished_{false};
 };
+
+inline bool IsCallableGuestAddress(uint32_t address) noexcept {
+#if MKW_DRAGOON
+    if (address == 0u || (address & 3u) != 0u) return false;
+    if (TranslatedFunctionRegistry::FindByAddressPtr(address) != nullptr) return true;
+    return address >= 0x80000000u && Memory::Contains(address, 4u);
+#else
+    return TranslatedFunctionRegistry::FindByAddressPtr(address) != nullptr;
+#endif
+}
 
 // Cold, profile-owned registration data is emitted in compact table shards.
 // Keeping it out of generated function bodies avoids one static constructor
@@ -627,6 +643,10 @@ template <uint32_t Target>
 inline void InvokeDirectCpu(CpuContext* ctx) {
     static_assert(Target != 0, "InvokeDirectCpu cannot target address 0");
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
+#if MKW_DRAGOON
+    InvokeIndirectCpu(Target, cpu);
+    return;
+#endif
     if constexpr (KnownNativeCpuCall<Target>::kAvailable) {
         const auto invokeKnownNative = [&]() {
             PpcNonvolatileGprGuard gprGuard(cpu);
@@ -731,6 +751,16 @@ inline void InvokeIndirectJump(uint32_t target, CpuContext* ctx) {
     // This is essential for tail calls via bctr where the 'this' pointer (r3)
     // must be passed correctly to the target function.
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
+#if MKW_DRAGOON
+    if (const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(target);
+        info && info->kind == FunctionKind::Native) {
+        if (TryDispatchResolvedCpuTarget(info, cpu)) {
+            return;
+        }
+    }
+    DragoonBackend::RunJump(cpu, target);
+    return;
+#endif
     if (TryDispatchRawCpuTarget(TranslatedFunctionRegistry::FindRawByAddressPtr(target), cpu)) {
         return;
     }
@@ -786,6 +816,16 @@ inline void InvokeIndirectCpu(uint32_t target, CpuContext* ctx) {
     if (target == 0) {
         ReportMissingCpuTarget(target, cpu);
     }
+#if MKW_DRAGOON
+    if (const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(target);
+        info && info->kind == FunctionKind::Native) {
+        if (TryDispatchResolvedCpuTarget(info, cpu)) {
+            return;
+        }
+    }
+    DragoonBackend::RunCall(cpu, target);
+    return;
+#endif
     if (TryDispatchRawCpuTarget(TranslatedFunctionRegistry::FindRawByAddressPtr(target), cpu)) {
         return;
     }

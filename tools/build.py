@@ -83,6 +83,10 @@ def main():
                         help='where --brawl-online=lock fetches the core (shared by build directories)')
     parser.add_argument('--release-version', default='',
                         help='the release this build is (v0.7.0), built in and logged; default: none (a dev build)')
+    parser.add_argument('--dragoon-dir', type=Path, default=ROOT.parent / 'dragoon',
+                        help='path to the Dragoon repository (default: ../dragoon)')
+    parser.add_argument('--static-recomp', action='store_true',
+                        help='use the legacy static C++ recompiler instead of Dragoon')
     parser.add_argument('--code-variants', type=Path,
                         help="a mod's code-variant spec (projects/brawl/tools/gen_variant_spec.py): its patched "
                              'functions are translated as it patches them, beside the unmodified translation')
@@ -227,6 +231,9 @@ def extract_code(image, cmake, work, build, jobs):
 
 
 def build_game(args, game, build):
+    if not args.static_recomp and not args.extract:
+        build_game_dragoon(args, game, build)
+        return
     for tool in ('git', 'clang', 'clang++', 'ninja'):
         if not shutil.which(tool):
             raise RuntimeError(f'Missing {tool} on PATH. See "Building from source" in README.md for the prerequisites.')
@@ -384,6 +391,43 @@ def build_game(args, game, build):
         text, found = re.subn(r'(?m)^\[paths\]\s*$', lambda _: f'[paths]\n{setting}', text, count=1)
     config.write_text(text if found else f'{text}\n[paths]\n{setting}\n')
     print(f'Built: {build / "native/WiiCompiled"}, playing {play}', flush=True)
+
+
+def build_game_dragoon(args, game, build):
+    """Build Emissary-Dragoon directly from wiicompiled/runtime without .NET or static C++ translation."""
+    for tool in ('clang', 'clang++', 'ninja', 'cargo'):
+        if not shutil.which(tool):
+            raise RuntimeError(f'Missing {tool} on PATH.')
+    play = args.disc if args.disc else game
+    compilers = f'{shutil.which("clang")}\n{shutil.which("clang++")}'
+    compilers_stamp = build / 'native-compilers.txt'
+    if compilers_stamp.exists() and compilers_stamp.read_text() != compilers:
+        (build / 'native/CMakeCache.txt').unlink(missing_ok=True)
+    compilers_stamp.write_text(compilers)
+    sdl = ['-DAURORA_SDL3_PROVIDER=vendor', '-DAURORA_SDL3_LIBUSB=ON'] if os.name == 'nt' else []
+    if sys.platform == 'darwin':
+        sdl = ['-DAURORA_SDL3_PROVIDER=vendor', '-DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew;/usr/local;/opt/X11;/usr/X11R6']
+    dragoon_dir = args.dragoon_dir.resolve()
+    run(args.cmake, '-S', ROOT / 'wiicompiled/runtime', '-B', build / 'native', '-G', 'Ninja', *sdl,
+        '-DCMAKE_BUILD_TYPE=Release',
+        f'-DCMAKE_C_COMPILER={Path(shutil.which("clang")).as_posix()}',
+        f'-DCMAKE_CXX_COMPILER={Path(shutil.which("clang++")).as_posix()}',
+        '-DMKW_DRAGOON=ON',
+        f'-DDRAGOON_DIR={dragoon_dir.as_posix()}',
+        *brawl_online_args(args),
+        f'-DMKW_RELEASE_VERSION={args.release_version}',
+        *args.native_arg)
+    run(args.cmake, '--build', build / 'native', '--target', 'WiiCompiled', '--parallel', args.jobs)
+    (build / 'native/portable.txt').write_text('Settings, saves and logs stay in the UserData folder next to this file.\n')
+    config = build / 'native/UserData/Config.toml'
+    config.parent.mkdir(exist_ok=True)
+    text = config.read_text() if config.exists() else ''
+    setting = f'dvd_root = {json.dumps(str(play))}'
+    text, found = re.subn(r'(?m)^dvd_root\s*=.*$', lambda _: setting, text)
+    if not found:
+        text, found = re.subn(r'(?m)^\[paths\]\s*$', lambda _: f'[paths]\n{setting}', text, count=1)
+    config.write_text(text if found else f'{text}\n[paths]\n{setting}\n')
+    print(f'Built (Dragoon): {build / "native/WiiCompiled"}, playing {play}', flush=True)
 
 
 if __name__ == '__main__':

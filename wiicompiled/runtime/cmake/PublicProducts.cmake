@@ -45,6 +45,9 @@ function(mkw_configure_object_target target)
         # instead of a ../ chain whose depth depends on the includer.
         "${MKW_RUNTIME_SOURCE_DIR}/.."
         "${MKW_RUNTIME_SOURCE_DIR}/../aurora-main/include")
+    if(MKW_DRAGOON)
+        target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dragoon-config")
+    endif()
     target_compile_definitions(${target} PRIVATE
         TARGET_PC)
     set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
@@ -148,6 +151,9 @@ if(MKW_JIT)
     # src/jit is part of SOURCES (CMakeLists.txt); every product takes its objects from this library.
     target_include_directories(mkw_runtime_common SYSTEM PRIVATE "${MKW_JIT_XBYAK_DIR}")
 endif()
+if(MKW_DRAGOON)
+    target_link_libraries(mkw_runtime_common PRIVATE dragoon)
+endif()
 target_link_libraries(mkw_runtime_common PRIVATE mkw_platform mkw::pugixml mkw::toml11 mkw::cryptopp mkw::mbedtls mkw::fatfs
     mkw::disc)
 # Save states compress their snapshots with zstd (aurora's pipeline cache brings it in).
@@ -230,13 +236,15 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     endif()
 endif()
 
-if(NOT MKW_BASE_COMMON_SHARDS)
-    message(FATAL_ERROR "Translator build graph contains no shared base shards")
-endif()
+if(NOT MKW_DRAGOON)
+    if(NOT MKW_BASE_COMMON_SHARDS)
+        message(FATAL_ERROR "Translator build graph contains no shared base shards")
+    endif()
 
-add_library(mkw_base_shared STATIC ${MKW_BASE_COMMON_SHARDS})
-mkw_configure_translated_target(mkw_base_shared)
-target_precompile_headers(mkw_base_shared PRIVATE "${MKW_RUNTIME_SOURCE_DIR}/include/mkw_pch.h")
+    add_library(mkw_base_shared STATIC ${MKW_BASE_COMMON_SHARDS})
+    mkw_configure_translated_target(mkw_base_shared)
+    target_precompile_headers(mkw_base_shared PRIVATE "${MKW_RUNTIME_SOURCE_DIR}/include/mkw_pch.h")
+endif()
 
 
 
@@ -265,12 +273,14 @@ function(mkw_configure_product target)
     else()
         set(mkw_gate_objdump "objdump")
     endif()
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND "${Python3_EXECUTABLE}" "${MKW_RUNTIME_SOURCE_DIR}/cmake/expansion_gate.py" "$<TARGET_FILE:${target}>"
-                "${MKW_RUNTIME_SOURCE_DIR}/../generated/base_translation_output.json" "${mkw_gate_objdump}"
-                "${MKW_MAX_EXPANSION}" "${mkw_gate_mode}"
-        VERBATIM)
+    if(NOT MKW_DRAGOON)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${Python3_EXECUTABLE}" "${MKW_RUNTIME_SOURCE_DIR}/cmake/expansion_gate.py" "$<TARGET_FILE:${target}>"
+                    "${MKW_RUNTIME_SOURCE_DIR}/../generated/base_translation_output.json" "${mkw_gate_objdump}"
+                    "${MKW_MAX_EXPANSION}" "${mkw_gate_mode}"
+            VERBATIM)
+    endif()
     target_link_libraries(${target} PRIVATE GekkoNet)
     if(TARGET mkw_brawl_online_core)
         # Brawl Online's core and its region sets (Dolphin's Data/Sys/Rollback) beside the executable.
@@ -301,6 +311,9 @@ function(mkw_configure_product target)
         # instead of a ../ chain whose depth depends on the includer.
         "${MKW_RUNTIME_SOURCE_DIR}/.."
         "${MKW_RUNTIME_SOURCE_DIR}/../aurora-main/include")
+    if(MKW_DRAGOON)
+        target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dragoon-config")
+    endif()
     target_compile_definitions(${target} PRIVATE
         SDL_MAIN_HANDLED _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION TARGET_PC)
     target_compile_features(${target} PRIVATE cxx_std_20)
@@ -309,7 +322,12 @@ function(mkw_configure_product target)
     # include the same fat translated headers; bound them by the same pool.
     mkw_bound_translated_compiles(${target})
     target_link_libraries(${target} PRIVATE
-        mkw_platform mkw_base_shared mkw::pugixml mkw::toml11 mkw::cryptopp mkw::mbedtls mkw::fatfs mkw::disc)
+        mkw_platform mkw::pugixml mkw::toml11 mkw::cryptopp mkw::mbedtls mkw::fatfs mkw::disc)
+    if(MKW_DRAGOON)
+        target_link_libraries(${target} PRIVATE dragoon)
+    else()
+        target_link_libraries(${target} PRIVATE mkw_base_shared)
+    endif()
 
     target_link_libraries(${target} PRIVATE
         aurora::gx aurora::pad aurora::si aurora::vi aurora::mtx)
@@ -439,10 +457,16 @@ endfunction()
 # libmain.so, and WiiCompiled.exe is the small loader in src/product/engine_loader.cpp that selects the engine's CPU variant.
 option(MKW_ENGINE_MODULE "Build the engine as a DLL plus the loader executable" OFF)
 set(MKW_ENGINE_MODULE_NAME "engine_usa" CACHE STRING "Output name of the engine module DLL")
-if(MKW_PLATFORM_ANDROID OR (MKW_PLATFORM_WINDOWS AND MKW_ENGINE_MODULE))
-    add_library(WiiCompiled SHARED ${MKW_BASE_REGISTRATION_SOURCES})
+if(MKW_DRAGOON)
+    set(MKW_PRODUCT_ENTRY_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/dragoon-config/dragoon_entry_stub.cpp")
+    file(WRITE "${MKW_PRODUCT_ENTRY_SOURCES}" "// Dragoon product target anchor TU.\n")
 else()
-    add_executable(WiiCompiled ${MKW_BASE_REGISTRATION_SOURCES})
+    set(MKW_PRODUCT_ENTRY_SOURCES ${MKW_BASE_REGISTRATION_SOURCES})
+endif()
+if(MKW_PLATFORM_ANDROID OR (MKW_PLATFORM_WINDOWS AND MKW_ENGINE_MODULE))
+    add_library(WiiCompiled SHARED ${MKW_PRODUCT_ENTRY_SOURCES})
+else()
+    add_executable(WiiCompiled ${MKW_PRODUCT_ENTRY_SOURCES})
 endif()
 mkw_configure_product(WiiCompiled)
 if(MKW_PLATFORM_WINDOWS AND MKW_ENGINE_MODULE)

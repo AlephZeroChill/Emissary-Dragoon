@@ -650,9 +650,8 @@ void GuestFiberManager::FiberProc(void* param)
     cpu->srr0 = entryPoint;
 
     
-    // Call the translated thread entry function
-    const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(entryPoint);
-    if (info) {
+    // Call the guest thread entry function
+    if (IsCallableGuestAddress(entryPoint)) {
         InvokeIndirectCpu(entryPoint, cpu);
     } else {
         RT_LOG(RT_TAG_OS) << "Thread entry 0x" << std::hex << entryPoint

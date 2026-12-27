@@ -56,6 +56,9 @@ size_t DvdPendingCallbackCount() { return 0; }
 namespace DetClock::detail { bool g_enabled = false; }
 namespace GuestCodePatch { void Sync() {} }
 namespace AxfxAsync { void Join() {} }
+#if MKW_DRAGOON
+namespace DragoonBackend { void Flush() {} }
+#endif
 namespace OsHleInternal {
 GuestThreadGuard gSleepTimerGuard{"gSleepTimerGuard"}, gOutstandingParkGuard{"gOutstandingParkGuard"};
 std::vector<SleepTimerEntry> gSleepTimers;

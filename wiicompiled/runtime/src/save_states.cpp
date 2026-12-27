@@ -203,6 +203,9 @@ void PutBack(const Snapshot& s) {
     }
     // As a rollback restore: the GX caches take a new digest of what the load wrote (gx_guest_write.h).
     GxGuestWrite::BumpRestoredPages();
+#if MKW_DRAGOON
+    DragoonBackend::Flush();
+#endif
     for (const StackCopy& copy : s.stacks) {
         std::memcpy(copy.from, copy.bytes.data(), copy.bytes.size());
         g_fibers[copy.fiber] = copy.slot;

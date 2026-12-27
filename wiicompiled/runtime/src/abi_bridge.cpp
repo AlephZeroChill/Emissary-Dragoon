@@ -38,7 +38,9 @@ static_assert(offsetof(CpuContext, hid2) == 512);
 static_assert(offsetof(CpuContext, srr0) == 516);
 static_assert(offsetof(CpuContext, srr1) == 520);
 static_assert(offsetof(CpuContext, msr) == 524);
+#if !MKW_DRAGOON
 static_assert(sizeof(CpuContext) == 528);
+#endif
 
 namespace {
 std::vector<TranslatedFunctionInfo>& Registry() {
@@ -469,6 +471,31 @@ std::optional<TranslatedFunctionInfo> TranslatedFunctionRegistry::FindNearestByA
         scan();
     }
     return best;
+}
+
+std::vector<const TranslatedFunctionInfo*> TranslatedFunctionRegistry::AllRegisteredNatives() {
+    std::vector<const TranslatedFunctionInfo*> out;
+    const auto collect = [&] {
+        const auto& entries = Registry();
+        const auto& addrIndex = AddressIndex();
+        out.reserve(addrIndex.size());
+        for (const auto& [addr, idx] : addrIndex) {
+            const auto& info = entries[idx];
+            if (info.kind == FunctionKind::Native) {
+                out.push_back(&info);
+            }
+        }
+        std::sort(out.begin(), out.end(), [](const TranslatedFunctionInfo* a, const TranslatedFunctionInfo* b) {
+            return a->address < b->address;
+        });
+    };
+    if (RegistryFrozen().load(std::memory_order_acquire)) {
+        collect();
+    } else {
+        std::lock_guard<std::mutex> lock(RegistryMutex());
+        collect();
+    }
+    return out;
 }
 
 namespace {

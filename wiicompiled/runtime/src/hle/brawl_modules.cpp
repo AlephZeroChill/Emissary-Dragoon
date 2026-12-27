@@ -27,6 +27,9 @@
 #include "memory.h"
 #include "runtime_log.h"
 
+#if MKW_DRAGOON
+#include "dragoon_backend.h"
+#else
 extern "C" void func_801DD964(CpuContext* ctx);  // Link(module, bss, fixed), translated
 extern "C" void func_801DD6A4(CpuContext* ctx);  // Relocate(imported-from or null for main, importer), translated
 extern "C" uint32_t g_dvdFstReservedBase;         // system_bridge.cpp
@@ -35,9 +38,11 @@ extern "C" uint32_t g_dvdFstReservedBase;         // system_bridge.cpp
 // in the synthetic REL at kHomeBase (projects/brawl/tools/build_modules.py).
 extern "C" const uint8_t kData_text2[];
 extern "C" const uint8_t kData_brawl_modules[];
+#endif
 
 namespace {
 
+#if !MKW_DRAGOON
 struct BrawlModule {
     uint32_t id;
     uint32_t image;    // home of the pre-linked image
@@ -285,6 +290,7 @@ bool LinkAtHome(uint32_t header, uint32_t gameBss) {
             m->id, m->image, header, gameBss);
     return true;
 }
+#endif  // !MKW_DRAGOON
 
 // Bugs in mods that a Wii hides by luck of what the heap held, fixed in the linked module (header and sections
 // absolute). Syriinge 0.6.0's core (sy_core, Project+ 3.x): the InjectionAbs constructor leaves Hook::trampoline
@@ -313,6 +319,30 @@ void FixKnownModBugs(uint32_t header) {
 
 void LinkModule(CpuContext* ctx, bool fixed) {
     const uint32_t header = ctx->gpr[3];
+#if MKW_DRAGOON
+    // Under Dragoon every .rel module links in place via the game's own Link(module, bss, fixed) at 0x801DD964,
+    // just like on Wii/Dolphin. Then we apply Syriinge fixes and invalidate any stale JIT code in the linked sections.
+    ctx->gpr[5] = fixed ? 1u : 0u;
+    InvokeIndirectCpu(0x801DD964u, ctx);
+    RT_LOGF(RT_TAG_OS, "REL module %u linked in place at 0x%08X (%s)\n", Memory::Read32(header), header,
+            ctx->gpr[3] ? "ok" : "FAILED");
+    if (ctx->gpr[3]) {
+        FixKnownModBugs(header);
+        uint32_t lo = header, hi = header + 0x4Cu;
+        const uint32_t sections = Memory::Read32(header + 0x10u), count = Memory::Read32(header + 0x0Cu);
+        for (uint32_t i = 1; i < count && i < 64; ++i) {
+            const uint32_t offset = Memory::Read32(sections + i * 8u) & ~1u;
+            const uint32_t size = Memory::Read32(sections + i * 8u + 4u);
+            if (offset == 0 || size == 0) continue;
+            lo = std::min(lo, offset);
+            hi = std::max(hi, offset + size);
+        }
+        if (hi > lo) {
+            DragoonBackend::InvalidateCode(lo, hi - lo);
+        }
+    }
+    return;
+#else
     if (LinkAtHome(header, ctx->gpr[4])) {
         // Modules linked in place before it (a mod's, Syriinge plugins) may import from it: relocate those imports,
         // as Link does for every module already loaded. Home-linked ones have nothing to relocate.
@@ -346,6 +376,7 @@ void LinkModule(CpuContext* ctx, bool fixed) {
         GuestCodePatch::ForgetRedirectsInto(lo, hi);
         RedirectHome(header);
     }
+#endif
 }
 
 }  // namespace
@@ -353,6 +384,9 @@ void LinkModule(CpuContext* ctx, bool fixed) {
 // Once the embedded pre-linked images are in guest memory and before the game runs (a resident module's home is about
 // to receive the game's own load of the file): every module's pristine image.
 void BrawlModulesSnapshotImages() {
+#if MKW_DRAGOON
+    return;
+#else
     std::lock_guard<std::mutex> lock(g_modulesMutex);
     // The homes end below the FST's reservation at the top of the MEM2 mapping (system_bridge.cpp), else the data
     // loader skipped what the mapping does not hold and the FST lands on the rest. The last home's veneers
@@ -385,11 +419,15 @@ void BrawlModulesSnapshotImages() {
         pristine.length = m.fixSize;
     }
     if (copied != 0) RT_LOGF(RT_TAG_OS, "REL modules: %zu pristine images differ from the embedded data, copied\n", copied);
+#endif
 }
 
 // After the code handler's boot pass (Gecko::Install): what it wrote into the resident modules' pre-linked images,
 // which no write trap covers yet. Each link at home starts from the pristine image and puts these back.
 void BrawlModulesRecordBootPatches() {
+#if MKW_DRAGOON
+    return;
+#else
     std::lock_guard<std::mutex> lock(g_modulesMutex);
     for (size_t i = 0; i < sizeof(kModules) / sizeof(kModules[0]); ++i) {
         const BrawlModule& m = kModules[i];
@@ -402,6 +440,7 @@ void BrawlModulesRecordBootPatches() {
             GuestCodePatch::RecordPatch(m.image + offset, value);
         }
     }
+#endif
 }
 
 // 0x801DDC44 OSLink(module, bss) = Link(module, bss, FALSE); 0x801DDC4C OSLinkFixed: version 3 only, then

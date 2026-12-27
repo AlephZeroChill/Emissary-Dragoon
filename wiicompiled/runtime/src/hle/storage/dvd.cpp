@@ -559,7 +559,7 @@ static fs::path ResolveDvdMappedHostPath(const std::string& dvdPath, const fs::p
     if (callbackPtr == 0) {
         return;
     }
-    if (!TranslatedFunctionRegistry::FindByAddressPtr(callbackPtr)) {
+    if (!IsCallableGuestAddress(callbackPtr)) {
         return;
     }
     auto& cpu = GetPersistentCpuContext();
@@ -600,7 +600,7 @@ bool DvdProcessPendingCallbacks(CpuContext* cpu) {
             g_pendingDvdCallbacks.pop_front();
         }
         any = true;
-        if (!TranslatedFunctionRegistry::FindByAddressPtr(cb.callbackPtr)) continue;
+        if (!IsCallableGuestAddress(cb.callbackPtr)) continue;
         CpuContext callbackCpu = cpu ? *cpu : GetPersistentCpuContext();
         callbackCpu.gpr[3] = static_cast<uint32_t>(cb.result);
         callbackCpu.gpr[4] = cb.commandBlock;
@@ -617,7 +617,7 @@ static void InvokeDvdLowCallback(uint32_t callbackPtr, int32_t result) {
     if (callbackPtr == 0) {
         return;
     }
-    if (!TranslatedFunctionRegistry::FindByAddressPtr(callbackPtr)) {
+    if (!IsCallableGuestAddress(callbackPtr)) {
         return;
     }
     auto& cpu = GetPersistentCpuContext();
@@ -1311,9 +1311,9 @@ extern "C" void DVDInit_HLE()
     // The disc's own file list was only for the extents above (LoadFstIndex runs once).
     std::vector<FstFileEntry>().swap(g_fstFiles);
 
-    // Initialize the translated DVD filesystem so it can use the published FST.
+    // Initialize the guest DVD filesystem so it can use the published FST.
     constexpr uint32_t kDvdFsInitAddress = 0x801F5ED8;
-    if (TranslatedFunctionRegistry::FindByAddressPtr(kDvdFsInitAddress)) {
+    if (IsCallableGuestAddress(kDvdFsInitAddress)) {
         InvokeIndirectCpu(kDvdFsInitAddress, &GetPersistentCpuContext());
     }
 
