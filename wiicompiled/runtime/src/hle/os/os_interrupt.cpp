@@ -31,6 +31,18 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
 {
     // Both OSDisableInterrupts and OSRestoreInterrupts land here. A failed lookup means no
     // context exists yet (normal during early boot), so we just skip the write in that case.
+#if MKW_LEAN_MEMORY
+    if (!MemoryInline::g_leanBase) [[unlikely]] return;
+    const uint32_t currentContext = MemoryInline::FlatRead32(kOSCurrentContextAddr);
+    if (currentContext < 0x80000000u || currentContext >= 0x95000000u) [[unlikely]] return;
+    const uint32_t modeFlagsAddr = currentContext + 0x1A2u;
+    const uint16_t modeFlags = MemoryInline::FlatRead16(modeFlagsAddr);
+    const uint16_t updated = enabled ? static_cast<uint16_t>(modeFlags | 0x0002u)
+                                     : static_cast<uint16_t>(modeFlags & static_cast<uint16_t>(~0x0002u));
+    if (updated != modeFlags) {
+        MemoryInline::FlatWrite16(modeFlagsAddr, updated);
+    }
+#else
     uint32_t currentContext = 0;
     if (!MemoryInline::TryReadGuestScalar(kOSCurrentContextAddr, currentContext) ||
         currentContext == 0) {
@@ -47,6 +59,7 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
         return;
     }
     MemoryInline::TryWriteGuestScalar(modeFlagsAddr, updated);
+#endif
 }
 } // namespace
 

@@ -29,7 +29,7 @@ struct View {
     uint8_t* at;
     uint64_t offset, length;
 };
-bool MapSharedViews(uint64_t size, const View* views, int count, std::string* error);
+bool MapSharedViews(uint64_t size, const View* views, int count, std::string* error, int* outFd = nullptr);
 
 // The aliased view (Linux and Windows; Memory::Init sets g_aliased when it made it): everything the window backs is backed again at
 // +1, +2, +3 and +4 GiB, the window's first 64 KiB at +5 GiB (the tail), and the 64 KiB below the window and after the

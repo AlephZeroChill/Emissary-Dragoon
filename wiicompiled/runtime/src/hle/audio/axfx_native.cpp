@@ -2396,7 +2396,11 @@ namespace Async {
 Mode GetMode() {
     static const Mode mode = [] {
         const Config& config = GetConfig();
+#if MKW_DRAGOON
+        Mode m = Mode::kOn;  // Emissary-Dragoon joins AxfxAsync at every rollback save/restore and effect boundary
+#else
         Mode m = func_801D7AE4_eabi != nullptr ? Mode::kOn : Mode::kOff;  // vanilla's EABI translation: on; P+: off
+#endif
         const char* v = std::getenv("AXFX_ASYNC");
         if (v != nullptr && *v != '\0')
             m = std::strcmp(v, "0") == 0 ? Mode::kOff : (std::strcmp(v, "check") == 0 ? Mode::kCheck : Mode::kOn);
@@ -3070,6 +3074,42 @@ void AXFXReverbHiExpCallback_Native(CpuContext* ctx) {
 void AXFXDelayCallback_Native(CpuContext* ctx) {
     Dispatch<Delay::kAddress>(ctx, g_delayStats, func_80203A10, func_80203A10_body, Delay::Run, DelayWriteRanges);
 }
+
+#if MKW_DRAGOON
+extern "C" bool AXFXReverbHiExpCallback_TryInline(CpuContext* ctx) {
+    static const int64_t guard = GuardIndexOf(Reverb::kAddress);
+    if (guard >= 0 && g_mkwGuestCodePatched[guard]) [[unlikely]] {
+        Async::Join();
+        return false;
+    }
+    const Config& config = GetConfig();
+    if (!config.native || config.verify) [[unlikely]] {
+        return false;
+    }
+    if (Reverb::Run(ctx)) [[likely]] {
+        return true;
+    }
+    Async::Join();
+    return false;
+}
+
+extern "C" bool AXFXDelayCallback_TryInline(CpuContext* ctx) {
+    static const int64_t guard = GuardIndexOf(Delay::kAddress);
+    if (guard >= 0 && g_mkwGuestCodePatched[guard]) [[unlikely]] {
+        Async::Join();
+        return false;
+    }
+    const Config& config = GetConfig();
+    if (!config.native || config.verify) [[unlikely]] {
+        return false;
+    }
+    if (Delay::Run(ctx)) [[likely]] {
+        return true;
+    }
+    Async::Join();
+    return false;
+}
+#endif
 
 REGISTER_NATIVE_FUNCTION_AS(0x80202A58, AXFXReverbHiExpCallback_Native, "AXFXReverbHiExpCallback_Native");
 REGISTER_NATIVE_FUNCTION_AS(0x80203A10, AXFXDelayCallback_Native, "AXFXDelayCallback_Native");

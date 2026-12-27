@@ -115,6 +115,17 @@ public:
     // configured size (aliased MEM1/MEM2 windows are clamped to what is behind
     // them). Used by the crash dump.
     static std::vector<RegionConfig> DescribeRegions();
+
+#if MKW_DRAGOON && defined(__linux__)
+    struct DragoonBackingFds {
+        int mem1Data = -1;
+        int mem1Dirty = -1;
+        int mem2Data = -1;
+        int mem2Dirty = -1;
+        int lcData = -1;
+    };
+    static const DragoonBackingFds& GetDragoonBackingFds() noexcept;
+#endif
 };
 
 // The translated-code access layer is kept separately from the public memory API.

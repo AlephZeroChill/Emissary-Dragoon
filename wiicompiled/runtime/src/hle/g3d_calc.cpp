@@ -2442,6 +2442,18 @@ extern "C" void G3dCalc_EnvTexMtx(CpuContext* ctx) {
 #endif
 }
 
+#if MKW_DRAGOON && MKW_LEAN_MEMORY
+extern "C" bool G3dCalc_TryMemcpy(CpuContext* ctx) {
+    return g3dcalc::Config().mode == 1 && g3dcalc::MemcpyNative(ctx);
+}
+extern "C" bool G3dCalc_TryFillMem(CpuContext* ctx) {
+    return g3dcalc::Config().mode == 1 && g3dcalc::FillMemNative(ctx);
+}
+extern "C" bool G3dCalc_TryMtx44Copy(CpuContext* ctx) {
+    return g3dcalc::Config().mode == 1 && g3dcalc::Mtx44CopyNative(ctx);
+}
+#endif
+
 // The fps log's window line (vi.cpp NSMBW_LOG_FPS, through G3dNativeLogStats): per native, calls per frame and how
 // they went.
 void G3dCalcLogStats(double frames) {

@@ -101,6 +101,11 @@ if(MKW_LEAN_MEMORY AND MKW_FLAT_MEMORY)
 endif()
 
 option(MKW_DRAGOON "Run guest PowerPC code through Dragoon instead of static recompilation" ON)
+if(MKW_DRAGOON AND MKW_PLATFORM_LINUX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+    # Build PIE on Linux x86-64 so the executable loads above 4 GiB, leaving the low 2 GiB
+    # free for Dragoon's guarded 32-bit guest RAM window (drops the memory base register).
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 
 # MKW_JIT (src/jit, docs/jit-design.md): guest code with no translation (Gecko code, plugins, patched functions) is
 # compiled to host code at run time instead of interpreted. x86-64 on Linux and Windows, with lean memory (the compiled
@@ -512,17 +517,12 @@ if(NOT MKW_JIT)
     list(REMOVE_ITEM SOURCES ${MKW_JIT_UNUSED_SOURCES})
 endif()
 if(MKW_DRAGOON)
-    # Static-recomp-only native bodies (wrap func_XXXXXXXX_body) and the static-recomp code-patch guard table.
-    # Dragoon executes the guest PowerPC code for these directly and provides its own runtime glue.
+    # Static-recomp-only subsystems: GuestCodePatch guard table (Dragoon tracks dirty code lines
+    # directly), cvt_fp2unsigned (Dragoon preserves ps0/ps1 separately), and game_natives (EABI-only).
     list(REMOVE_ITEM SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/src/guest_code_patch.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/hle/audio/axfx_native.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/hle/cvt_fp2unsigned.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/hle/g3d_calc.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/hle/g3d_native.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/hle/game_natives.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/hle/gecko_handler.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/hle/mtx.cpp")
+        "${CMAKE_CURRENT_LIST_DIR}/src/hle/game_natives.cpp")
     if(NOT BRAWL_ONLINE_ROOT)
         list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/brawl_online_core.cpp")
     endif()

@@ -304,6 +304,9 @@ struct LeanBankCopies {
     std::vector<uint64_t> offsets;
 };
 std::vector<LeanBankCopies> g_leanBankCopies;  // Memory::Init's; RefreshLeanStorePolicy reads it
+#if MKW_DRAGOON && defined(__linux__)
+Memory::DragoonBackingFds g_dragoonFds{};
+#endif
 
 void StoreViewSync(const uint8_t* policy);
 
@@ -765,58 +768,116 @@ void MapLeanBanks(const std::vector<LeanBankCopies>& banks, uint8_t* window) {
         return true;
     };
     for (const LeanBankCopies& bank : banks) {
+#if MKW_DRAGOON && defined(__linux__)
+        const bool wantSharedSingle = (bank.offsets.size() == 1) &&
+            (bank.offsets[0] == 0x10000000u || bank.offsets[0] == 0x20000000u);
+        if (bank.offsets.size() == 1 && !wantSharedSingle) {
+            backPrivately(bank);
+            continue;
+        }
+#else
         if (bank.offsets.size() == 1) {
             backPrivately(bank);
             continue;
         }
+#endif
         const uint64_t marksSize = bank.size >> 6;
+        const bool shareMarks = (marksSize >= kChunk && marksSize % kChunk == 0);
         std::vector<uint8_t*> data, marks;
-        bool shareable = bank.size % kChunk == 0 && marksSize % kChunk == 0;
+        bool shareable = bank.size % kChunk == 0 && (bank.offsets.size() == 1 || shareMarks);
         for (const uint64_t offset : bank.offsets) {
             const uint64_t marksOffset = MemoryInline::kLeanDirtyOffset + (offset >> 6);
-            shareable = shareable && offset % kChunk == 0 && marksOffset % kChunk == 0 && unbacked(offset, bank.size) &&
-                        unbacked(marksOffset, marksSize);
+            shareable = shareable && offset % kChunk == 0 && unbacked(offset, bank.size);
+            if (shareMarks) {
+                shareable = shareable && marksOffset % kChunk == 0 && unbacked(marksOffset, marksSize);
+                marks.push_back(window + marksOffset);
+            }
             data.push_back(window + offset);
-            marks.push_back(window + marksOffset);
         }
         std::string error = "a copy not 64 KiB aligned, or already backed";
         // each copy's views: its window offset and, in the aliased view, its aliases (LeanAliasViews)
-        const auto mapCopies = [&](uint64_t size, const std::vector<uint8_t*>& targets) {
+        const auto mapCopies = [&](uint64_t size, const std::vector<uint8_t*>& targets, int* outFd) {
             std::vector<LeanWindow::View> views;
             for (uint8_t* const target : targets) {
                 LeanWindow::View v[kLeanMaxViews];
                 const int n = LeanAliasViews(static_cast<uint64_t>(target - window), 0, size, v);
                 views.insert(views.end(), v, v + n);
             }
-            return LeanWindow::MapSharedViews(size, views.data(), static_cast<int>(views.size()), &error);
+            return LeanWindow::MapSharedViews(size, views.data(), static_cast<int>(views.size()), &error, outFd);
         };
-        if (shareable && mapCopies(bank.size, data) && mapCopies(marksSize, marks)) {
+        int dataFd = -1;
+        int marksFd = -1;
+#if MKW_DRAGOON && defined(__linux__)
+        const bool keepFds = true;
+#else
+        const bool keepFds = false;
+#endif
+        if (shareable && mapCopies(bank.size, data, keepFds ? &dataFd : nullptr) &&
+            (!shareMarks || mapCopies(marksSize, marks, keepFds ? &marksFd : nullptr))) {
+#if MKW_DRAGOON && defined(__linux__)
+            const auto assignFd = [](int& slot, int fd) {
+                if (slot >= 0) close(slot);
+                slot = fd;
+            };
+            if (!bank.offsets.empty()) {
+                if (bank.offsets[0] == 0x00000000u && bank.size == Memory::kMem1BankSize) {
+                    assignFd(g_dragoonFds.mem1Data, dataFd);
+                    assignFd(g_dragoonFds.mem1Dirty, marksFd);
+                    dataFd = marksFd = -1;
+                } else if (bank.offsets[0] == 0x10000000u && bank.size == Memory::kMem2Size) {
+                    assignFd(g_dragoonFds.mem2Data, dataFd);
+                    assignFd(g_dragoonFds.mem2Dirty, marksFd);
+                    dataFd = marksFd = -1;
+                } else if (bank.offsets[0] == 0x20000000u && bank.size == Memory::kLockedCacheSize) {
+                    assignFd(g_dragoonFds.lcData, dataFd);
+                    dataFd = -1;
+                }
+            }
+            if (dataFd >= 0) close(dataFd);
+            if (marksFd >= 0) close(marksFd);
+#endif
             for (size_t i = 0; i < data.size(); ++i) {
                 const uint64_t dataChunk = static_cast<uint64_t>(data[i] - window) >> kShift;
-                const uint64_t marksChunk = static_cast<uint64_t>(marks[i] - window) >> kShift;
                 std::memset(g_leanChunkBacked + dataChunk, 1, bank.size >> kShift);
-                std::memset(g_leanChunkBacked + marksChunk, 1, marksSize >> kShift);
                 StoreViewProtectNew(dataChunk << kShift, bank.size);
-                StoreViewProtectNew(marksChunk << kShift, marksSize);
             }
-            g_leanBackedBytes += bank.size + marksSize;
-            for (size_t i = 0; i < marks.size(); ++i)  // each slice's spill byte (often the next copy's first, shared)
-                BackLeanWindow(static_cast<uint64_t>(marks[i] - window) + marksSize, 1);
-            std::memset(data[0], 0, bank.size);
-            std::memset(marks[0], 0, marksSize);
-            // The copies are one memory: a byte stored through the first reads back through every other.
-            for (const auto& views : {std::make_pair(&data, bank.size), std::make_pair(&marks, marksSize)}) {
-                uint8_t* const probe = (*views.first)[0] + views.second - 1;
-                *probe = 0x5A;
-                for (const uint8_t* view : *views.first)
-                    if (view[views.second - 1] != 0x5A)
-                        throw std::runtime_error("lean memory: " + bank.name + "'s copies do not share their memory");
-                *probe = 0;
+            if (shareMarks) {
+                for (size_t i = 0; i < marks.size(); ++i) {
+                    const uint64_t marksChunk = static_cast<uint64_t>(marks[i] - window) >> kShift;
+                    std::memset(g_leanChunkBacked + marksChunk, 1, marksSize >> kShift);
+                    StoreViewProtectNew(marksChunk << kShift, marksSize);
+                }
+                g_leanBackedBytes += marksSize;
+                for (size_t i = 0; i < marks.size(); ++i)  // each slice's spill byte (often the next copy's first, shared)
+                    BackLeanWindow(static_cast<uint64_t>(marks[i] - window) + marksSize, 1);
+                std::memset(marks[0], 0, marksSize);
+            } else {
+                for (const uint64_t offset : bank.offsets) {
+                    BackLeanWindow(MemoryInline::kLeanDirtyOffset + (offset >> 6), ((bank.size - 1) >> 6) + 2);
+                }
             }
-            RT_LOG(RT_TAG_MEMORY) << "lean window: " << bank.name << "'s " << data.size()
-                                  << " copies share one memory and one set of dirty marks" << std::endl;
+            g_leanBackedBytes += bank.size;
+            if (data.size() > 1) {
+                std::memset(data[0], 0, bank.size);
+                // The copies are one memory: a byte stored through the first reads back through every other.
+                for (const auto& views : {std::make_pair(&data, bank.size), std::make_pair(&marks, marksSize)}) {
+                    if (views.first->empty()) continue;
+                    uint8_t* const probe = (*views.first)[0] + views.second - 1;
+                    *probe = 0x5A;
+                    for (const uint8_t* view : *views.first)
+                        if (view[views.second - 1] != 0x5A)
+                            throw std::runtime_error("lean memory: " + bank.name + "'s copies do not share their memory");
+                    *probe = 0;
+                }
+                RT_LOG(RT_TAG_MEMORY) << "lean window: " << bank.name << "'s " << data.size()
+                                      << " copies share one memory and one set of dirty marks" << std::endl;
+            }
             continue;
         }
+#if MKW_DRAGOON && defined(__linux__)
+        if (dataFd >= 0) close(dataFd);
+        if (marksFd >= 0) close(marksFd);
+#endif
 #if defined(__SWITCH__)
         RT_LOG(RT_TAG_MEMORY) << "lean window: " << bank.name << "'s " << data.size()
                               << " copies are separate memory here (" << error
@@ -1315,3 +1376,9 @@ std::vector<Memory::RegionConfig> Memory::DescribeRegions() {
     }
     return info;
 }
+
+#if MKW_DRAGOON && defined(__linux__)
+const Memory::DragoonBackingFds& Memory::GetDragoonBackingFds() noexcept {
+    return g_dragoonFds;
+}
+#endif

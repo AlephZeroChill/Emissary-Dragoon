@@ -80,7 +80,8 @@ uint32_t Commit(uint8_t* at, uint64_t size) {
     return committed == at ? 0u : static_cast<uint32_t>(GetLastError());
 }
 
-bool MapSharedViews(uint64_t size, const View* views, int count, std::string* error) {
+bool MapSharedViews(uint64_t size, const View* views, int count, std::string* error, int* outFd) {
+    if (outFd) *outFd = -1;
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, static_cast<DWORD>(size >> 32),
                                         static_cast<DWORD>(size & 0xFFFFFFFFu), nullptr);
     if (section == nullptr) {
@@ -124,7 +125,8 @@ uint8_t* Reserve(uint64_t size) { return static_cast<uint8_t*>(HorizonLeanWindow
 
 uint32_t Commit(uint8_t* at, uint64_t size) { return HorizonLeanWindowBack(at, size); }
 
-bool MapSharedViews(uint64_t, const View*, int, std::string* error) {
+bool MapSharedViews(uint64_t, const View*, int, std::string* error, int* outFd) {
+    if (outFd) *outFd = -1;
     *error = "Horizon cannot map one memory object twice";
     return false;
 }
@@ -143,7 +145,8 @@ uint32_t Commit(uint8_t* at, uint64_t size) {
     return mprotect(at, size, PROT_READ | PROT_WRITE) == 0 ? 0u : static_cast<uint32_t>(errno);
 }
 
-bool MapSharedViews(uint64_t size, const View* views, int count, std::string* error) {
+bool MapSharedViews(uint64_t size, const View* views, int count, std::string* error, int* outFd) {
+    if (outFd) *outFd = -1;
     const auto fail = [&](const char* what, int fd) {
         *error = std::string(what) + " failed (" + std::strerror(errno) + ")";
         if (fd >= 0) close(fd);
@@ -178,7 +181,11 @@ bool MapSharedViews(uint64_t size, const View* views, int count, std::string* er
                                 static_cast<off_t>(views[i].offset));
         if (view != views[i].at) return fail("mmap", fd);
     }
-    close(fd);  // the mappings keep the object
+    if (outFd) {
+        *outFd = fd;
+    } else {
+        close(fd);  // the mappings keep the object
+    }
     return true;
 }
 

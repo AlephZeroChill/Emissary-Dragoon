@@ -1490,3 +1490,18 @@ extern "C" void BrawlMtx_C_MTXLightPerspective(CpuContext* ctx)
     if (LightPerspectiveNative(ctx)) [[likely]] return;
     [[clang::musttail]] return func_801ECBF0_body(ctx);
 }
+
+#if MKW_DRAGOON
+extern "C" bool BrawlMtx_TryPSMTXCopy(CpuContext* ctx) {
+    return g_mode == 0 && CopyNative(ctx);
+}
+extern "C" bool BrawlMtx_TryPSMTXConcat(CpuContext* ctx) {
+    return g_mode == 0 && ConcatNative(ctx);
+}
+extern "C" bool BrawlMtx_TryPSMTXConcatArray(CpuContext* ctx) {
+    return g_mode == 0 && ConcatArrayNative(ctx);
+}
+extern "C" bool BrawlMtx_TryPSMTXInverse(CpuContext* ctx) {
+    return g_mode == 0 && InverseNative(ctx);
+}
+#endif

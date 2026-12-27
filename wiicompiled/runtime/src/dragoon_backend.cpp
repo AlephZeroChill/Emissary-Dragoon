@@ -6,6 +6,7 @@
 
 #include "abi_bridge.h"
 #include "brawl_dirty_memory.h"
+#include "brawl_write_watch.h"
 #include "brawl_online_core.h"
 #include "brawl_online_ipc.h"
 #include "brawl_rollback.h"
@@ -47,10 +48,15 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 // Alignment guarantee required by Dragoon when uncounted=true and calls!=0.
 static_assert((offsetof(CpuContext, dragoon_stop) - 7u) % 8u == 0u,
               "dragoon_stop - 7 must be 8-byte aligned");
+static_assert(sizeof(CpuContext) <= 4096u,
+              "CpuContext must fit within the first 4 KiB page of dragoon_sparse");
 
 namespace DragoonBackend {
 namespace {
@@ -87,7 +93,22 @@ enum class HookKind : uint8_t {
     PcRollbackUpdateSystem,
     PcRollbackAnchorPads,
     PcGeckoHandler,
+    G3dNativeDraw,
 };
+
+extern "C" void BrawlGecko_CodeHandler(CpuContext* ctx);
+extern "C" bool BrawlMtx_TryPSMTXCopy(CpuContext* ctx);
+extern "C" bool BrawlMtx_TryPSMTXConcat(CpuContext* ctx);
+extern "C" bool BrawlMtx_TryPSMTXConcatArray(CpuContext* ctx);
+extern "C" bool BrawlMtx_TryPSMTXInverse(CpuContext* ctx);
+extern "C" bool AXFXReverbHiExpCallback_TryInline(CpuContext* ctx);
+extern "C" bool AXFXDelayCallback_TryInline(CpuContext* ctx);
+extern "C" bool G3dCalc_TryMemcpy(CpuContext* ctx);
+extern "C" bool G3dCalc_TryFillMem(CpuContext* ctx);
+extern "C" bool G3dCalc_TryMtx44Copy(CpuContext* ctx);
+extern "C" int32_t OS__DisableInterrupts_HLE();
+extern "C" int32_t OS__EnableInterrupts_HLE();
+extern "C" int32_t OS__RestoreInterrupts_HLE(int32_t level);
 
 struct HookSlot {
     uint32_t addr = 0;
@@ -96,12 +117,89 @@ struct HookSlot {
     const TranslatedFunctionInfo* nativeInfo = nullptr;
     uint8_t outlinePass = 0;
     bool active = false;
+    bool syncFloatCr = true;
+    bool canYield = true;
 };
 
 dragoon_engine* g_engine = nullptr;
+dragoon_guarded* g_guarded = nullptr;
+uint8_t* g_guardedStart = nullptr;
+uint32_t g_guardedLow = 0;
+bool g_useGuarded = false;
+
+constexpr size_t kMaxHookSlots = 4096u;
 std::mutex g_hooksMutex;
-std::vector<HookSlot> g_hooks;
+HookSlot g_hookSlots[kMaxHookSlots]{};
+std::atomic<size_t> g_hookSlotCount{0};
 std::unordered_map<uint32_t, size_t> g_hookByAddr;
+
+#if defined(__linux__)
+// Per-OS-thread execution state backed by dragoon_sparse(4 KiB + 64 MiB + 4 KiB),
+// with BrawlDirtyMemory::leanBlocks' MEM1 and MEM2 memfds aliased at +4096 so Dragoon
+// writes dirty marks directly into Emissary's rollback WriteWatch map in guarded mode.
+constexpr size_t kSparseDirtyOffset = 4096u;
+constexpr size_t kSparseTotalBytes = kSparseDirtyOffset + (1ull << 26) + 4096u;
+
+struct ThreadSparseState {
+    dragoon_sparse* sparse = nullptr;
+    CpuContext* ctx = nullptr;
+
+    ~ThreadSparseState() {
+        if (sparse) {
+            dragoon_sparse_free(sparse);
+            sparse = nullptr;
+            ctx = nullptr;
+        }
+    }
+
+    CpuContext* Ensure() {
+        if (ctx) return ctx;
+        sparse = dragoon_sparse_new(kSparseTotalBytes);
+        if (!sparse) {
+            throw std::runtime_error("[dragoon] dragoon_sparse_new failed");
+        }
+        uint8_t* const base = dragoon_sparse_start(sparse);
+        uint8_t* const dirty = base + kSparseDirtyOffset;
+        const auto& fds = Memory::GetDragoonBackingFds();
+        const auto mapSlice = [&](size_t off, size_t len, int fd) {
+            void* p = mmap(dirty + off, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+            if (p != dirty + off) {
+                throw std::runtime_error("[dragoon] mmap failed aliasing dirty marks into sparse state");
+            }
+        };
+        // MEM1 cached (0x80..0x87 -> 0x000000..0x200000) and uncached (0xC0..0xC7 -> 0x01000000..0x01200000).
+        constexpr size_t kMem1Marks = Memory::kMem1BankSize >> 6;  // 512 KiB
+        for (size_t m = 0; m < 4u; ++m) {
+            mapSlice(m * kMem1Marks, kMem1Marks, fds.mem1Dirty);
+            mapSlice(0x01000000u + m * kMem1Marks, kMem1Marks, fds.mem1Dirty);
+        }
+        // MEM2 cached (0x90..0x94 -> 0x00400000) and uncached (0xD0..0xD4 -> 0x01400000).
+        constexpr size_t kMem2Marks = Memory::kMem2Size >> 6;  // 1.25 MiB (0x140000)
+        mapSlice(0x00400000u, kMem2Marks, fds.mem2Dirty);
+        mapSlice(0x01400000u, kMem2Marks, fds.mem2Dirty);
+
+        // Verify shared aliasing with BrawlDirtyMemory::leanBlocks.
+        if (BrawlDirtyMemory::leanBlocks) {
+            const uint8_t orig0 = BrawlDirtyMemory::leanBlocks[0];
+            dirty[0] = static_cast<uint8_t>(orig0 ^ 0x5Au);
+            if (BrawlDirtyMemory::leanBlocks[0] != static_cast<uint8_t>(orig0 ^ 0x5Au)) {
+                throw std::runtime_error("[dragoon] MEM1 dirty marks do not alias leanBlocks");
+            }
+            dirty[0] = orig0;
+            const uint8_t orig2 = BrawlDirtyMemory::leanBlocks[0x00400000u];
+            dirty[0x00400000u] = static_cast<uint8_t>(orig2 ^ 0x5Au);
+            if (BrawlDirtyMemory::leanBlocks[0x00400000u] != static_cast<uint8_t>(orig2 ^ 0x5Au)) {
+                throw std::runtime_error("[dragoon] MEM2 dirty marks do not alias leanBlocks");
+            }
+            dirty[0x00400000u] = orig2;
+        }
+        ctx = reinterpret_cast<CpuContext*>(base);
+        return ctx;
+    }
+};
+
+thread_local ThreadSparseState t_sparseState;
+#endif
 
 struct CodeRange {
     uint32_t start;
@@ -137,16 +235,32 @@ std::unordered_map<uint32_t, uint64_t> g_diagHookCounts;
 struct CodePage {
     uint32_t guestAddr = 0;   // 4 KiB aligned (0x80xxxxxx or 0x90xxxxxx)
     uint32_t canonAddr = 0;   // guestAddr & kLeanMask
+    std::atomic<uint64_t> codeLineMask{0};  // 1 bit per 64-byte line actually fetched by Dragoon
     alignas(64) uint8_t shadow[4096];
 };
 
 constexpr uint32_t kMaxCanonicalPages = 1u << 18;  // 1 GiB / 4 KiB = 262,144 pages
-std::atomic<uint64_t> g_codePageBits[kMaxCanonicalPages / 64u]{};
+struct CodePageMeta {
+    uint32_t canonAddr = 0;
+    uint32_t pageIdx = 0;
+};
+std::atomic<CodePage*> g_codePageByIdx[kMaxCanonicalPages]{};
 std::mutex g_codePagesMutex;
-CodePage* g_codePageList[kMaxCanonicalPages]{};
+CodePageMeta g_codePageMeta[kMaxCanonicalPages]{};
 std::atomic<size_t> g_codePageCount{0};
 std::vector<std::unique_ptr<CodePage>> g_codePagesOwned;
 std::unordered_map<uint32_t, CodePage*> g_codePageByCanon;
+
+// Cached subset of code pages currently tracked by rollback WriteWatch, refreshed lazily
+// when either g_codePageCount or BrawlDirtyMemory::trackedEpoch changes.
+std::vector<CodePageMeta> g_trackedCodeMeta;
+uint32_t g_trackedCacheEpoch = 0;
+size_t g_trackedCacheCount = 0;
+
+thread_local uint32_t t_pendingRestoreSeq = 0;
+thread_local bool t_hasPendingRestore = false;
+thread_local bool t_inGeckoPass = false;
+thread_local std::vector<uint32_t> t_deferredCodeMarks;
 
 // Dirty code lines whose bytes actually changed at each WriteWatch consume sequence,
 // so rollback restores only re-check code lines modified since the restored snapshot.
@@ -158,22 +272,30 @@ inline void NoteCodePage(uint32_t guestPc) {
     const uint32_t pageAddr = guestPc & ~0xFFFu;
     const uint32_t canonAddr = pageAddr & MemoryInline::kLeanMask;
     const uint32_t pageIdx = canonAddr >> 12;
-    const uint64_t bit = 1ull << (pageIdx & 63u);
-    auto& word = g_codePageBits[pageIdx >> 6];
-    if ((word.load(std::memory_order_relaxed) & bit) != 0u) return;
-    if ((word.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0u) {
-        auto page = std::make_unique<CodePage>();
-        page->guestAddr = pageAddr;
-        page->canonAddr = canonAddr;
-        std::memcpy(page->shadow, MemoryInline::g_leanBase + canonAddr, 4096u);
-        CodePage* raw = page.get();
-        std::lock_guard<std::mutex> lock(g_codePagesMutex);
-        g_codePageByCanon[canonAddr] = raw;
-        const size_t idx = g_codePageCount.load(std::memory_order_relaxed);
-        g_codePageList[idx] = raw;
-        g_codePageCount.store(idx + 1u, std::memory_order_release);
-        g_codePagesOwned.push_back(std::move(page));
+    const uint64_t lineBit = 1ull << ((guestPc >> 6) & 63u);
+    if (CodePage* const existing = g_codePageByIdx[pageIdx].load(std::memory_order_acquire)) {
+        if ((existing->codeLineMask.load(std::memory_order_relaxed) & lineBit) == 0u) {
+            existing->codeLineMask.fetch_or(lineBit, std::memory_order_relaxed);
+        }
+        return;
     }
+    std::lock_guard<std::mutex> lock(g_codePagesMutex);
+    if (CodePage* const existing = g_codePageByIdx[pageIdx].load(std::memory_order_relaxed)) {
+        existing->codeLineMask.fetch_or(lineBit, std::memory_order_relaxed);
+        return;
+    }
+    auto page = std::make_unique<CodePage>();
+    page->guestAddr = pageAddr;
+    page->canonAddr = canonAddr;
+    page->codeLineMask.store(lineBit, std::memory_order_relaxed);
+    std::memcpy(page->shadow, MemoryInline::g_leanBase + canonAddr, 4096u);
+    CodePage* raw = page.get();
+    g_codePageByCanon[canonAddr] = raw;
+    const size_t idx = g_codePageCount.load(std::memory_order_relaxed);
+    g_codePageMeta[idx] = CodePageMeta{canonAddr, pageIdx};
+    g_codePageCount.store(idx + 1u, std::memory_order_release);
+    g_codePageByIdx[pageIdx].store(raw, std::memory_order_release);
+    g_codePagesOwned.push_back(std::move(page));
 }
 
 void RefreshShadowRange(uint32_t start, uint32_t bytes) {
@@ -198,37 +320,111 @@ void CheckDirtyCodeImpl(uint32_t recordSeq) {
     uint8_t* const base = MemoryInline::g_leanBase;
     uint64_t linesDirty = 0;
     uint64_t linesChanged = 0;
-    const size_t count = g_codePageCount.load(std::memory_order_acquire);
-    for (size_t i = 0; i < count; ++i) {
-        CodePage& page = *g_codePageList[i];
-        const uint32_t canonPage = page.canonAddr;
-        const bool tracked = BrawlDirtyMemory::trackedPages[canonPage >> 16].load(std::memory_order_relaxed) != 0;
-        if (recordSeq != 0u && !tracked) continue;  // SaveFrame only consumes tracked pages
-        uint8_t* const pageMarks = marks + (canonPage >> 6);
-        const uint8_t* const guestPage = base + canonPage;
-        for (uint32_t w = 0; w < 8u; ++w) {
-            uint64_t bits = 0;
-            std::memcpy(&bits, pageMarks + w * 8u, sizeof(bits));
-            if (bits == 0u) continue;
-            for (uint32_t b = 0; b < 8u; ++b) {
-                const uint32_t idx = w * 8u + b;
-                if (pageMarks[idx] == 0u) continue;
-                ++linesDirty;
-                const uint32_t off = idx << 6;
-                if (std::memcmp(guestPage + off, page.shadow + off, 64u) != 0) {
-                    std::memcpy(page.shadow + off, guestPage + off, 64u);
-                    const uint32_t lineAddr = page.guestAddr + off;
-                    dragoon_check(g_engine, lineAddr, 64u);
-                    ++linesChanged;
-                    if (recordSeq != 0u && tracked) {
-                        std::lock_guard<std::mutex> hlock(g_dirtyHistoryMutex);
-                        g_dirtyCodeHistory.emplace_back(recordSeq, lineAddr);
-                    }
-                }
-                if (!tracked) {
-                    pageMarks[idx] = 0u;
+    const size_t totalCount = g_codePageCount.load(std::memory_order_acquire);
+
+    const CodePageMeta* list = g_codePageMeta;
+    size_t count = totalCount;
+    if (recordSeq != 0u) {
+        const uint32_t epoch = BrawlDirtyMemory::trackedEpoch.load(std::memory_order_acquire);
+        if (epoch != g_trackedCacheEpoch || totalCount != g_trackedCacheCount) {
+            g_trackedCodeMeta.clear();
+            for (size_t i = 0; i < totalCount; ++i) {
+                const CodePageMeta m = g_codePageMeta[i];
+                if (BrawlDirtyMemory::trackedPages[m.canonAddr >> 16].load(std::memory_order_relaxed) != 0) {
+                    g_trackedCodeMeta.push_back(m);
                 }
             }
+            g_trackedCacheEpoch = epoch;
+            g_trackedCacheCount = totalCount;
+        }
+        list = g_trackedCodeMeta.data();
+        count = g_trackedCodeMeta.size();
+    }
+
+#if defined(__AVX2__)
+    const __m256i zero = _mm256_setzero_si256();
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        const CodePageMeta meta = list[i];
+        const uint32_t canonPage = meta.canonAddr;
+        uint8_t* const pageMarks = marks + (canonPage >> 6);
+        uint64_t dirtyMask = 0;
+#if defined(__AVX2__)
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pageMarks));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pageMarks + 32));
+        const __m256i any = _mm256_or_si256(v0, v1);
+        if (_mm256_testz_si256(any, any)) continue;
+        const uint32_t m0 = ~static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, zero)));
+        const uint32_t m1 = ~static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, zero)));
+        dirtyMask = uint64_t{m0} | (uint64_t{m1} << 32);
+#else
+        uint64_t anyOr = 0;
+        uint64_t words[8];
+        std::memcpy(words, pageMarks, 64u);
+        for (int w = 0; w < 8; ++w) anyOr |= words[w];
+        if (anyOr == 0u) continue;
+        for (uint32_t idx = 0; idx < 64u; ++idx) {
+            if (pageMarks[idx] != 0u) dirtyMask |= (1ull << idx);
+        }
+#endif
+        CodePage& page = *g_codePageByIdx[meta.pageIdx].load(std::memory_order_relaxed);
+        const bool tracked = (recordSeq != 0u) ||
+                             (BrawlDirtyMemory::trackedPages[canonPage >> 16].load(std::memory_order_relaxed) != 0);
+        uint64_t codeMask = dirtyMask & page.codeLineMask.load(std::memory_order_relaxed);
+        const uint8_t* const guestPage = base + canonPage;
+        while (codeMask != 0u) {
+            const uint32_t idx = static_cast<uint32_t>(std::countr_zero(codeMask));
+            codeMask &= (codeMask - 1u);
+            ++linesDirty;
+            const uint32_t off = idx << 6;
+#if defined(__AVX2__)
+            const __m256i g0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(guestPage + off));
+            const __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(page.shadow + off));
+            const __m256i g1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(guestPage + off + 32));
+            const __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(page.shadow + off + 32));
+            const __m256i eq = _mm256_and_si256(_mm256_cmpeq_epi8(g0, s0), _mm256_cmpeq_epi8(g1, s1));
+            const bool differs = (_mm256_movemask_epi8(eq) != -1);
+            if (differs) {
+                _mm256_store_si256(reinterpret_cast<__m256i*>(page.shadow + off), g0);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(page.shadow + off + 32), g1);
+#else
+            const bool differs = (std::memcmp(guestPage + off, page.shadow + off, 64u) != 0);
+            if (differs) {
+                std::memcpy(page.shadow + off, guestPage + off, 64u);
+#endif
+                const uint32_t lineAddr = page.guestAddr + off;
+                RefreshPristineDolGuards(lineAddr, 64u);
+                const uint64_t dropped = dragoon_check(g_engine, lineAddr, 64u);
+                if (g_diag && dropped > 0u) {
+                    static std::atomic<int> s_dropLogs{0};
+                    if (s_dropLogs.fetch_add(1, std::memory_order_relaxed) < 25) {
+                        RT_LOGF(RT_TAG_RUNTIME, "[dragoon] CheckDirtyCode dropped %llu region(s) at 0x%08X (recordSeq=%u)\n",
+                                static_cast<unsigned long long>(dropped), lineAddr, recordSeq);
+                    }
+                }
+                ++linesChanged;
+                if (recordSeq != 0u && tracked) {
+                    std::lock_guard<std::mutex> hlock(g_dirtyHistoryMutex);
+                    g_dirtyCodeHistory.emplace_back(recordSeq, lineAddr);
+                }
+            }
+        }
+        if (!tracked) {
+            if (BrawlDirtyMemory::planUntrackedMarkClearing) {
+                const uint32_t pageMarkBase = canonPage >> 6;
+                uint64_t m = dirtyMask;
+                while (m != 0u) {
+                    const uint32_t idx = static_cast<uint32_t>(std::countr_zero(m));
+                    m &= (m - 1u);
+                    BrawlDirtyMemory::planUntrackedMarkClearing(pageMarkBase + idx);
+                }
+            }
+#if defined(__AVX2__)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(pageMarks), zero);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(pageMarks + 32), zero);
+#else
+            std::memset(pageMarks, 0, 64u);
+#endif
         }
     }
     if (g_diag) {
@@ -317,9 +513,10 @@ inline void SyncToDragoon(CpuContext& ctx) {
 }
 
 inline void PrepareContext(CpuContext& ctx) {
+    uint8_t* const memPtr = g_useGuarded ? g_guardedStart : MemoryInline::g_leanBase;
     if (!ctx.dragoon_table) {
         ctx.dragoon_table = dragoon_table(g_engine);
-        ctx.dragoon_memory = MemoryInline::g_leanBase;
+        ctx.dragoon_memory = memPtr;
         ctx.dragoon_next = DRAGOON_NO_NEXT;
         ctx.dragoon_reserve = DRAGOON_PPC_NONE;
         ctx.dragoon_reserved = 0;
@@ -330,6 +527,9 @@ inline void PrepareContext(CpuContext& ctx) {
         ctx.dragoon_calls = 0;
         ctx.dragoon_pipe_cur = t_wgpBuf;
         ctx.dragoon_pipe_end = t_wgpBuf + kWgpBytes - 8u;
+        if ((ctx.msr & 0x8000u) == 0u) {
+            ctx.msr |= 0x8000u;  // EE enabled at thread startup (matches g_interrupts_enabled)
+        }
         for (int i = 0; i < 32; ++i) {
             ctx.dragoon_fpr[i][0] = ctx.fpr[i].d;
             ctx.dragoon_fpr[i][1] = 0.0;
@@ -340,7 +540,7 @@ inline void PrepareContext(CpuContext& ctx) {
         }
         ctx.dragoon_ca = (ctx.xer >> 29) & 1u;
     } else {
-        ctx.dragoon_memory = MemoryInline::g_leanBase;
+        ctx.dragoon_memory = memPtr;
         ctx.dragoon_pipe_cur = t_wgpBuf;
         ctx.dragoon_pipe_end = t_wgpBuf + kWgpBytes - 8u;
         SyncToDragoon(ctx);
@@ -700,6 +900,66 @@ inline void WriteGuestScalar(uint32_t ea, uint32_t val, uint32_t bytes) {
     if (bytes == 1u) MemoryInline::FlatStore<uint8_t>(ea, static_cast<uint8_t>(val));
     else if (bytes == 2u) MemoryInline::FlatStore<uint16_t>(ea, static_cast<uint16_t>(val));
     else MemoryInline::FlatStore<uint32_t>(ea, val);
+}
+
+// Fast path for the overwhelmingly hottest DRAGOON_INTERPRET instructions (mfspr, mtspr, mftb, dcbz_l),
+// avoiding the full 32-FPR + 8-CR SyncFromDragoon / SyncToDragoon round-trip.
+inline bool TryStepOneFast(CpuContext& ctx, uint32_t& pc) {
+    if ((pc & 3u) != 0u || pc < 0x80000000u || !MemoryInline::g_leanBase) return false;
+    uint32_t raw = 0;
+    std::memcpy(&raw, MemoryInline::g_leanBase + (pc & MemoryInline::kLeanMask), sizeof(raw));
+    const uint32_t w = BSwap32(raw);
+    const uint32_t op = w >> 26;
+    if (op == 31u) {
+        const uint32_t xo = (w >> 1) & 1023u;
+        const uint32_t rd = (w >> 21) & 31u;
+        if (xo == 339u) {  // mfspr
+            const uint32_t spr = DecodeSpr(w);
+            if (g_diag) {
+                const uint32_t key = (31u << 22) | (339u << 12) | spr;
+                std::lock_guard<std::mutex> lock(g_diagInterpMutex);
+                if (++g_diagInterpOps[key] == 1u) g_diagInterpSamplePc[key] = pc;
+            }
+            if (spr == 1u) {
+                ctx.xer = (ctx.xer & ~0x20000000u) | ((ctx.dragoon_ca & 1u) << 29);
+                ctx.gpr[rd] = ctx.xer;
+            } else {
+                ctx.gpr[rd] = PPC_ReadSpr(spr);
+            }
+            pc += 4u;
+            return true;
+        }
+        if (xo == 467u) {  // mtspr
+            const uint32_t spr = DecodeSpr(w);
+            if (g_diag) {
+                const uint32_t key = (31u << 22) | (467u << 12) | spr;
+                std::lock_guard<std::mutex> lock(g_diagInterpMutex);
+                if (++g_diagInterpOps[key] == 1u) g_diagInterpSamplePc[key] = pc;
+            }
+            if (spr == 1u) {
+                ctx.xer = ctx.gpr[rd];
+                ctx.dragoon_ca = (ctx.xer >> 29) & 1u;
+            } else {
+                PPC_WriteSpr(spr, ctx.gpr[rd]);
+            }
+            pc += 4u;
+            return true;
+        }
+        if (xo == 371u) {  // mftb / mftbu
+            const uint32_t tbr = DecodeSpr(w);
+            if (g_diag) {
+                const uint32_t key = (31u << 22) | (371u << 12) | tbr;
+                std::lock_guard<std::mutex> lock(g_diagInterpMutex);
+                if (++g_diagInterpOps[key] == 1u) g_diagInterpSamplePc[key] = pc;
+            }
+            if (tbr == 268u) ctx.gpr[rd] = PPC_Mftb();
+            else if (tbr == 269u) ctx.gpr[rd] = PPC_Mftbu();
+            else ctx.gpr[rd] = 0u;
+            pc += 4u;
+            return true;
+        }
+    }
+    return false;
 }
 
 void StepOne(CpuContext& ctx, uint32_t& pc) {
@@ -1227,15 +1487,19 @@ void StepOne(CpuContext& ctx, uint32_t& pc) {
 HookSlot& GetOrCreateSlotLocked(uint32_t addr) {
     auto it = g_hookByAddr.find(addr);
     if (it != g_hookByAddr.end()) {
-        return g_hooks[it->second];
+        return g_hookSlots[it->second];
     }
-    const size_t idx = g_hooks.size();
-    HookSlot slot;
+    const size_t idx = g_hookSlotCount.load(std::memory_order_relaxed);
+    if (idx >= kMaxHookSlots) {
+        throw std::runtime_error("[dragoon] exceeded kMaxHookSlots");
+    }
+    HookSlot& slot = g_hookSlots[idx];
+    slot = HookSlot{};
     slot.addr = addr;
     slot.reason = kReasonFirstHook + static_cast<uint32_t>(idx);
-    g_hooks.push_back(slot);
     g_hookByAddr[addr] = idx;
-    return g_hooks.back();
+    g_hookSlotCount.store(idx + 1u, std::memory_order_release);
+    return slot;
 }
 
 void SyncSlotLocked(const HookSlot& slot) {
@@ -1314,33 +1578,63 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
 
     bool useOriginal = startOriginal;
 
+#if defined(__linux__)
+    CpuContext* const run = g_useGuarded ? t_sparseState.Ensure() : &c;
+    const bool aliasedRun = g_useGuarded && (run != &c);
+    if (aliasedRun) {
+        std::memcpy(run, &c, sizeof(CpuContext));
+    }
+    CpuContext* const prevRunCtx = g_currentCpuContext;
+    if (aliasedRun) {
+        g_currentCpuContext = run;
+    }
+    struct GuardedRunScope {
+        CpuContext* prev;
+        CpuContext* runPtr;
+        CpuContext* guestPtr;
+        bool active;
+        ~GuardedRunScope() {
+            FlushWgp(*runPtr);
+            if (active) {
+                std::memcpy(guestPtr, runPtr, sizeof(CpuContext));
+                g_currentCpuContext = prev;
+            }
+        }
+    } guardedScope{prevRunCtx, run, &c, aliasedRun};
+#else
+    CpuContext* const run = &c;
+    constexpr bool aliasedRun = false;
+#endif
+
     for (;;) {
-        if (setReturnSentinel && c.dragoon_pc == kReturnSentinel) {
+        if (setReturnSentinel && run->dragoon_pc == kReturnSentinel) {
             return;
         }
 
-        const dragoon_event ev = useOriginal ? dragoon_run_original(g_engine, &c)
-                                             : dragoon_run(g_engine, &c);
+        const dragoon_event ev = useOriginal ? dragoon_run_original(g_engine, run)
+                                             : dragoon_run(g_engine, run);
         useOriginal = false;
-        FlushWgp(c);
+        FlushWgp(*run);
 
         if (ev.kind == DRAGOON_STOPPED || ev.kind == DRAGOON_DEADLINE) {
             continue;
         }
 
         if (ev.kind == DRAGOON_INTERPRET) {
-            if (setReturnSentinel && c.dragoon_pc == kReturnSentinel) {
+            if (setReturnSentinel && run->dragoon_pc == kReturnSentinel) {
                 return;
             }
             if (g_diag) {
                 g_diagInterpret.fetch_add(1, std::memory_order_relaxed);
             }
-            uint32_t pc = static_cast<uint32_t>(c.dragoon_pc);
-            SyncFromDragoon(c);
-            StepOne(c, pc);
-            SyncToDragoon(c);
-            c.dragoon_pc = pc;
-            c.dragoon_next = DRAGOON_NO_NEXT;
+            uint32_t pc = static_cast<uint32_t>(run->dragoon_pc);
+            if (!TryStepOneFast(*run, pc)) {
+                SyncFromDragoon(*run);
+                StepOne(*run, pc);
+                SyncToDragoon(*run);
+            }
+            run->dragoon_pc = pc;
+            run->dragoon_next = DRAGOON_NO_NEXT;
             continue;
         }
 
@@ -1351,42 +1645,65 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
             if (g_diag) {
                 g_diagHooks.fetch_add(1, std::memory_order_relaxed);
             }
-            HookSlot slot;
-            {
+            const size_t idx = ev.reason - kReasonFirstHook;
+            if (idx >= g_hookSlotCount.load(std::memory_order_acquire)) {
+                RT_LOGF(RT_TAG_RUNTIME, "[dragoon] FATAL: unknown hook reason %u at pc=0x%08X\n",
+                        ev.reason, static_cast<uint32_t>(run->dragoon_pc));
+                std::abort();
+            }
+            const HookSlot slot = g_hookSlots[idx];
+            if (g_diag) {
                 std::lock_guard<std::mutex> lock(g_hooksMutex);
-                const size_t idx = ev.reason - kReasonFirstHook;
-                if (idx >= g_hooks.size()) {
-                    RT_LOGF(RT_TAG_RUNTIME, "[dragoon] FATAL: unknown hook reason %u at pc=0x%08X\n",
-                            ev.reason, static_cast<uint32_t>(c.dragoon_pc));
-                    std::abort();
-                }
-                slot = g_hooks[idx];
-                if (g_diag) {
-                    ++g_diagHookCounts[slot.addr];
-                }
+                ++g_diagHookCounts[slot.addr];
             }
 
-            SyncFromDragoon(c);
+            // Only flush sparse CpuContext <-> caller CpuContext around hooks that can switch
+            // host fibers (and thus share this OS thread's t_sparseState with another guest thread).
+            const bool needYieldSync = aliasedRun && slot.canYield;
+            if (needYieldSync) {
+                std::memcpy(&c, run, sizeof(CpuContext));
+                g_currentCpuContext = &c;
+            }
+            CpuContext& h = needYieldSync ? c : *run;
+            struct YieldResync {
+                CpuContext* runPtr;
+                CpuContext* guestPtr;
+                bool active;
+                ~YieldResync() {
+                    if (active) {
+                        std::memcpy(runPtr, guestPtr, sizeof(CpuContext));
+                        g_currentCpuContext = runPtr;
+                    }
+                }
+            } yieldResync{run, &c, needYieldSync};
+
+            if (slot.syncFloatCr) {
+                SyncFromDragoon(h);
+            } else {
+                h.pc = static_cast<uint32_t>(h.dragoon_pc);
+            }
 
             switch (slot.kind) {
             case HookKind::NativeHle: {
-                const uint32_t callerLr = c.lr;
-                TryDispatchResolvedCpuTarget(slot.nativeInfo, &c);
-                SyncToDragoon(c);
-                c.dragoon_pc = callerLr;
-                c.dragoon_next = DRAGOON_NO_NEXT;
+                const uint32_t callerLr = h.lr;
+                TryDispatchResolvedCpuTarget(slot.nativeInfo, &h);
+                if (slot.syncFloatCr) {
+                    SyncToDragoon(h);
+                }
+                h.dragoon_pc = callerLr;
+                h.dragoon_next = DRAGOON_NO_NEXT;
                 break;
             }
 
             case HookKind::OutlineDraw: {
                 const bool wantOutline =
-                    !((slot.outlinePass == 0 && c.gpr[4] != 6 && c.gpr[4] != 7) || g3dn::IsDrawSuppressed() ||
+                    !((slot.outlinePass == 0 && h.gpr[4] != 6 && h.gpr[4] != 7) || g3dn::IsDrawSuppressed() ||
                       (!aurora_get_outlines_on() && aurora_get_shading() == 0));
                 if (wantOutline) {
                     const FighterOutline::ModelState previous = FighterOutline::current;
                     auto& cur = FighterOutline::current;
-                    const uint32_t model = c.gpr[3];
-                    cur.pass = slot.outlinePass ? slot.outlinePass : (c.gpr[4] == 6 ? 1 : 2);
+                    const uint32_t model = h.gpr[3];
+                    cur.pass = slot.outlinePass ? slot.outlinePass : (h.gpr[4] == 6 ? 1 : 2);
                     cur.character = FighterOutline::IsMainFighterModel(model, Memory::TryRead32);
                     cur.metal = cur.character && FighterOutline::UsesMetalMaterial(model, Memory::TryRead32);
                     cur.flatMaterial = cur.character && FighterOutline::UsesFlatOutlineMaterial(model, Memory::TryRead32);
@@ -1400,11 +1717,11 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
                         FighterOutline::ModelState prev;
                         ~OutlineRestore() { prev.Emit(); FighterOutline::current = prev; }
                     } outlineRestore{previous};
-                    const uint32_t callerLr = c.lr;
-                    RunOriginal(&c, slot.addr);
-                    SyncToDragoon(c);
-                    c.dragoon_pc = callerLr;
-                    c.dragoon_next = DRAGOON_NO_NEXT;
+                    const uint32_t callerLr = h.lr;
+                    RunOriginal(&h, slot.addr);
+                    SyncToDragoon(h);
+                    h.dragoon_pc = callerLr;
+                    h.dragoon_next = DRAGOON_NO_NEXT;
                 } else {
                     useOriginal = true;
                 }
@@ -1413,13 +1730,13 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
 
             case HookKind::PcBrawlOnlineStage:
                 BrawlOnline::Stage();
-                SyncToDragoon(c);
+                SyncToDragoon(h);
                 useOriginal = true;
                 break;
 
             case HookKind::PcSeedCrossplayStage:
                 BrawlRollback::SeedCrossplayStage();
-                SyncToDragoon(c);
+                SyncToDragoon(h);
                 useOriginal = true;
                 break;
 
@@ -1429,14 +1746,14 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
                         static uint64_t s_loopCount = 0;
                         if ((++s_loopCount % 600u) == 0u) LogStats();
                     }
-                    BrawlRollback::RunLoop(&c, [](CpuContext* loopCtx) {
+                    BrawlRollback::RunLoop(&h, [](CpuContext* loopCtx) {
                         ++t_rollbackLoopDepth;
                         RunEngineLoop(loopCtx, 0x800171B4u, /*startOriginal=*/true, /*setReturnSentinel=*/false);
                         --t_rollbackLoopDepth;
                     });
-                    SyncToDragoon(c);
-                    c.dragoon_pc = 0x800171B4u;
-                    c.dragoon_next = DRAGOON_NO_NEXT;
+                    SyncToDragoon(h);
+                    h.dragoon_pc = 0x800171B4u;
+                    h.dragoon_next = DRAGOON_NO_NEXT;
                 } else {
                     useOriginal = true;
                 }
@@ -1444,12 +1761,12 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
             }
 
             case HookKind::PcOnlineFrameEnd:
-                if (t_rollbackLoopDepth > 0 && BrawlOnlineCore::Enabled() && BrawlOnlineCore::FrameEnd(&c)) {
-                    SyncToDragoon(c);
-                    c.dragoon_pc = 0x80017508u;
-                    c.dragoon_next = DRAGOON_NO_NEXT;
+                if (t_rollbackLoopDepth > 0 && BrawlOnlineCore::Enabled() && BrawlOnlineCore::FrameEnd(&h)) {
+                    SyncToDragoon(h);
+                    h.dragoon_pc = 0x80017508u;
+                    h.dragoon_next = DRAGOON_NO_NEXT;
                 } else {
-                    SyncToDragoon(c);
+                    SyncToDragoon(h);
                     useOriginal = true;
                 }
                 break;
@@ -1457,7 +1774,7 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
             case HookKind::PcRollbackLoopEnd:
                 if (t_rollbackLoopDepth > 0) {
                     if (BrawlOnlineCore::Enabled()) {
-                        BrawlOnlineCore::LoopEnd(&c);
+                        BrawlOnlineCore::LoopEnd(&h);
                     }
                     return;  // ends this RunLoop pass
                 }
@@ -1466,28 +1783,25 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
 
             case HookKind::PcRollbackLoopFix1:
                 if (t_rollbackLoopDepth > 0 && BrawlRollback::DrivesLoop()) {
-                    c.gpr[20] = 1u;
+                    h.gpr[20] = 1u;
                 }
-                SyncToDragoon(c);
                 useOriginal = true;
                 break;
 
             case HookKind::PcRollbackLoopFix2:
                 if (t_rollbackLoopDepth > 0 && BrawlRollback::DrivesLoop()) {
-                    c.gpr[20] = 1u;
-                    Memory::Write32(c.gpr[23] + 0xFCu, Memory::Read16(c.gpr[23] + 0xF8u));
+                    h.gpr[20] = 1u;
+                    Memory::Write32(h.gpr[23] + 0xFCu, Memory::Read16(h.gpr[23] + 0xF8u));
                 }
-                SyncToDragoon(c);
                 useOriginal = true;
                 break;
 
             case HookKind::PcOnlineSound: {
                 if (BrawlOnlineCore::Enabled()) {
-                    const uint32_t to = BrawlOnlineCore::SoundHook(&c, slot.addr);
-                    SyncToDragoon(c);
+                    const uint32_t to = BrawlOnlineCore::SoundHook(&h, slot.addr);
                     if (to != slot.addr) {
-                        c.dragoon_pc = to;
-                        c.dragoon_next = DRAGOON_NO_NEXT;
+                        h.dragoon_pc = to;
+                        h.dragoon_next = DRAGOON_NO_NEXT;
                         break;
                     }
                 }
@@ -1496,37 +1810,64 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
             }
 
             case HookKind::PcRollbackRun: {
-                const uint32_t callerLr = c.lr;
-                BrawlRollback::Run(&c, [](CpuContext* rcCtx) { RunOriginal(rcCtx, 0x80017618u); });
-                SyncToDragoon(c);
-                c.dragoon_pc = callerLr;
-                c.dragoon_next = DRAGOON_NO_NEXT;
+                const uint32_t callerLr = h.lr;
+                BrawlRollback::Run(&h, [](CpuContext* rcCtx) { RunOriginal(rcCtx, 0x80017618u); });
+                SyncToDragoon(h);
+                h.dragoon_pc = callerLr;
+                h.dragoon_next = DRAGOON_NO_NEXT;
                 break;
             }
 
             case HookKind::PcRollbackUpdateSystem: {
-                const uint32_t callerLr = c.lr;
-                BrawlRollback::UpdateSystem(&c, [](CpuContext* rcCtx) { RunOriginal(rcCtx, 0x8002A210u); });
-                SyncToDragoon(c);
-                c.dragoon_pc = callerLr;
-                c.dragoon_next = DRAGOON_NO_NEXT;
+                const uint32_t callerLr = h.lr;
+                BrawlRollback::UpdateSystem(&h, [](CpuContext* rcCtx) { RunOriginal(rcCtx, 0x8002A210u); });
+                SyncToDragoon(h);
+                h.dragoon_pc = callerLr;
+                h.dragoon_next = DRAGOON_NO_NEXT;
                 break;
             }
 
             case HookKind::PcRollbackAnchorPads: {
-                const uint32_t callerLr = c.lr;
-                RunOriginal(&c, 0x80029438u);
+                const uint32_t callerLr = h.lr;
+                RunOriginal(&h, 0x80029438u);
                 BrawlRollback::AnchorPads(false);
-                SyncToDragoon(c);
-                c.dragoon_pc = callerLr;
-                c.dragoon_next = DRAGOON_NO_NEXT;
+                SyncToDragoon(h);
+                h.dragoon_pc = callerLr;
+                h.dragoon_next = DRAGOON_NO_NEXT;
                 break;
             }
 
             case HookKind::PcGeckoHandler: {
-                const uint32_t callerLr = c.lr;
+                const uint32_t callerLr = h.lr;
                 const auto t0 = g_diag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                RunOriginal(&c, 0x800018A8u);
+                static const int kGeckoGuard = FindGuardedFunctionIndex(0x800018A8u);
+                if (kGeckoGuard < 0 || g_mkwGuestCodePatched[kGeckoGuard] == 0) {
+                    t_inGeckoPass = true;
+                    BrawlGecko_CodeHandler(&h);
+                    t_inGeckoPass = false;
+                    if (!t_deferredCodeMarks.empty()) {
+                        std::sort(t_deferredCodeMarks.begin(), t_deferredCodeMarks.end());
+                        t_deferredCodeMarks.erase(std::unique(t_deferredCodeMarks.begin(), t_deferredCodeMarks.end()),
+                                                  t_deferredCodeMarks.end());
+                        for (uint32_t mark : t_deferredCodeMarks) {
+                            const uint32_t canonPage = (mark << 6) & ~0xFFFu;
+                            const uint32_t pageIdx = canonPage >> 12;
+                            if (CodePage* const page = g_codePageByIdx[pageIdx].load(std::memory_order_acquire)) {
+                                const uint32_t off = (mark & 63u) << 6;
+                                const uint8_t* const guest = MemoryInline::g_leanBase + canonPage + off;
+                                if (std::memcmp(guest, page->shadow + off, 64u) != 0) {
+                                    std::memcpy(page->shadow + off, guest, 64u);
+                                    const uint32_t lineAddr = page->guestAddr + off;
+                                    RefreshPristineDolGuards(lineAddr, 64u);
+                                    dragoon_check(g_engine, lineAddr, 64u);
+                                }
+                            }
+                        }
+                        t_deferredCodeMarks.clear();
+                    }
+                } else {
+                    RunOriginal(&h, 0x800018A8u);
+                }
                 if (g_diag) {
                     const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                         std::chrono::steady_clock::now() - t0)
@@ -1535,9 +1876,21 @@ void RunEngineLoop(CpuContext* ctx, uint32_t entryAddr, bool startOriginal, bool
                     g_diagGeckoNs.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
                 }
                 CheckDirtyCodeImpl(0u);
-                SyncToDragoon(c);
-                c.dragoon_pc = callerLr;
-                c.dragoon_next = DRAGOON_NO_NEXT;
+                SyncToDragoon(h);
+                h.dragoon_pc = callerLr;
+                h.dragoon_next = DRAGOON_NO_NEXT;
+                break;
+            }
+
+            case HookKind::G3dNativeDraw: {
+                const uint32_t callerLr = h.lr;
+                static const int kG3dGuard = FindGuardedFunctionIndex(0x801A64B0u);
+                if (g_mkwNativeHook[0] && (kG3dGuard < 0 || g_mkwGuestCodePatched[kG3dGuard] == 0) && g_mkwNativeHook[0](&h)) {
+                    h.dragoon_pc = callerLr;
+                    h.dragoon_next = DRAGOON_NO_NEXT;
+                } else {
+                    useOriginal = true;
+                }
                 break;
             }
             }
@@ -1575,6 +1928,36 @@ uint64_t DragoonLeafFloatHook(void* user, void* state, uint64_t) {
     return c.lr;
 }
 
+uint64_t DragoonOsDisableIntHook(void*, void* state, uint64_t) {
+    auto& c = *static_cast<CpuContext*>(state);
+    FlushWgp(c);
+    c.gpr[3] = static_cast<uint32_t>(OS__DisableInterrupts_HLE());
+    return c.lr;
+}
+
+uint64_t DragoonOsEnableIntHook(void*, void* state, uint64_t) {
+    auto& c = *static_cast<CpuContext*>(state);
+    FlushWgp(c);
+    c.gpr[3] = static_cast<uint32_t>(OS__EnableInterrupts_HLE());
+    return c.lr;
+}
+
+uint64_t DragoonOsRestoreIntHook(void*, void* state, uint64_t) {
+    auto& c = *static_cast<CpuContext*>(state);
+    FlushWgp(c);
+    c.gpr[3] = static_cast<uint32_t>(OS__RestoreInterrupts_HLE(static_cast<int32_t>(c.gpr[3])));
+    return c.lr;
+}
+
+template <bool (*TryFn)(CpuContext*)>
+uint64_t DragoonAxfxInlineHook(void*, void* state, uint64_t) {
+    auto& c = *static_cast<CpuContext*>(state);
+    if (!TryFn(&c)) [[unlikely]] {
+        return DRAGOON_ORIGINAL;
+    }
+    return c.lr;
+}
+
 uint64_t DragoonOsGetTimeHook(void* user, void* state, uint64_t) {
     if (MemoryInline::FlatRead32(0x801E1B34u) != 0x7C6D42E6u) {
         return DRAGOON_ORIGINAL;
@@ -1584,10 +1967,140 @@ uint64_t DragoonOsGetTimeHook(void* user, void* state, uint64_t) {
     return c.lr;
 }
 
+uint64_t DragoonOsGetTickHook(void*, void* state, uint64_t) {
+    if (MemoryInline::FlatRead32(0x801E1B4Cu) != 0x7C6C42E6u) {
+        return DRAGOON_ORIGINAL;
+    }
+    auto& c = *static_cast<CpuContext*>(state);
+    c.gpr[3] = PPC_Mftb();
+    return c.lr;
+}
+
+uint64_t DragoonPpcMfhid2Hook(void*, void* state, uint64_t) {
+    if (MemoryInline::FlatRead32(0x801D5134u) != 0x7C78E2A6u ||
+        MemoryInline::FlatRead32(0x801D5138u) != 0x4E800020u) {
+        return DRAGOON_ORIGINAL;
+    }
+    auto& c = *static_cast<CpuContext*>(state);
+    c.gpr[3] = c.hid2;
+    return c.lr;
+}
+
+uint64_t DragoonLcQueueWaitHook(void*, void* state, uint64_t) {
+    // LCQueueWait (0x801D7AE4): loops on mfspr rX, 920 (HID2) until DMA queue length <= r3.
+    // All LC DMA transfers complete synchronously here, so LCQueueWait is a pure no-op.
+    const uint32_t w = MemoryInline::FlatRead32(0x801D7AE8u);
+    if ((w >> 26) != 31u || ((w >> 1) & 1023u) != 339u || DecodeSpr(w) != 920u) {
+        const uint32_t w0 = MemoryInline::FlatRead32(0x801D7AE4u);
+        if ((w0 >> 26) != 31u || ((w0 >> 1) & 1023u) != 339u || DecodeSpr(w0) != 920u) {
+            return DRAGOON_ORIGINAL;
+        }
+    }
+    return static_cast<CpuContext*>(state)->lr;
+}
+
+// Fast inline Locked-Cache DMA load for LCLoadBlocks (0x801D7950):
+// replaces two mtspr DMA_U/DMA_L DRAGOON_INTERPRET exits per call with a single direct memcpy.
+uint64_t DragoonLcLoadBlocksHook(void*, void* state, uint64_t) {
+    const uint32_t w1 = MemoryInline::FlatRead32(0x801D795Cu);
+    const uint32_t w2 = MemoryInline::FlatRead32(0x801D796Cu);
+    if ((w1 >> 26) != 31u || ((w1 >> 1) & 1023u) != 467u || DecodeSpr(w1) != 922u ||
+        (w2 >> 26) != 31u || ((w2 >> 1) & 1023u) != 467u || DecodeSpr(w2) != 923u) {
+        return DRAGOON_ORIGINAL;
+    }
+    auto& c = *static_cast<CpuContext*>(state);
+    const uint32_t lcAddr = c.gpr[3] & ~0x1Fu;
+    const uint32_t src = c.gpr[4] & 0x1FFFFFFFu;
+    const uint32_t blocksArg = c.gpr[5];
+    const uint32_t dmaU = ((blocksArg >> 2) & 31u) | src;
+    const uint32_t dmaL = lcAddr | ((blocksArg << 2) & 12u) | 0x10u;
+    uint32_t blocks = ((dmaU & 0x1Fu) << 2) | ((dmaL >> 2) & 3u);
+    if (blocks == 0u) blocks = 128u;
+    const uint32_t memAddr = dmaU & ~0x1Fu;
+    const uint32_t bytes = blocks * 32u;
+    uint8_t* const mem = Memory::GetPointer(memAddr, bytes);
+    uint8_t* const lc = Memory::GetPointer(lcAddr, bytes);
+    if (mem != nullptr && lc != nullptr) {
+        std::memcpy(lc, mem, bytes);
+    }
+    PPC_WriteSpr(922u, dmaU);
+    PPC_WriteSpr(923u, dmaL);
+    c.gpr[4] = src;
+    c.gpr[6] = dmaL | 2u;
+    return c.lr;
+}
+
+uint64_t DragoonLcQueueLengthHook(void*, void* state, uint64_t) {
+    // LCQueueLength (0x801D7AD8): mfspr r4, 920; rlwinm r3, r4, 8, 28, 31; blr
+    const uint32_t w = MemoryInline::FlatRead32(0x801D7AD8u);
+    if ((w >> 26) != 31u || ((w >> 1) & 1023u) != 339u || DecodeSpr(w) != 920u) {
+        return DRAGOON_ORIGINAL;
+    }
+    auto& c = *static_cast<CpuContext*>(state);
+    c.gpr[3] = 0u;
+    return c.lr;
+}
+
+// Inline OSSaveContext (0x801D8034): eliminates ~65k mfxer DRAGOON_INTERPRET exits.
+uint64_t DragoonOsSaveContextHook(void*, void* state, uint64_t) {
+    if (MemoryInline::FlatRead32(0x801D8034u) != 0xBDA30034u ||
+        MemoryInline::FlatRead32(0x801D80B0u) != 0x4E800020u) [[unlikely]] {
+        return DRAGOON_ORIGINAL;
+    }
+    auto& c = *static_cast<CpuContext*>(state);
+    const uint32_t dst = c.gpr[3];
+    if (dst < 0x80000000u || dst >= 0x95000000u - 0x1C8u) [[unlikely]] {
+        return DRAGOON_ORIGINAL;
+    }
+    for (uint32_t r = 13u; r < 32u; ++r) {
+        MemoryInline::FlatWriteRam32(dst + r * 4u, c.gpr[r]);
+    }
+    for (uint32_t i = 1u; i <= 7u; ++i) {
+        MemoryInline::FlatWriteRam32(dst + 0x1A4u + i * 4u, c.gqr[i]);
+    }
+    uint32_t cr = 0u;
+    for (int i = 0; i < 8; ++i) {
+        cr |= static_cast<uint32_t>(dragoon_ppc_field(c.dragoon_cr[i]) & 0xFu) << (28 - i * 4);
+    }
+    MemoryInline::FlatWriteRam32(dst + 0x80u, cr);
+    MemoryInline::FlatWriteRam32(dst + 0x84u, c.lr);
+    MemoryInline::FlatWriteRam32(dst + 0x198u, c.lr);
+    MemoryInline::FlatWriteRam32(dst + 0x19Cu, c.msr);
+    MemoryInline::FlatWriteRam32(dst + 0x88u, c.ctr);
+    const uint32_t xer = (c.xer & ~0x20000000u) | ((c.dragoon_ca & 1u) << 29);
+    MemoryInline::FlatWriteRam32(dst + 0x8Cu, xer);
+    MemoryInline::FlatWriteRam32(dst + 0x04u, c.gpr[1]);
+    MemoryInline::FlatWriteRam32(dst + 0x08u, c.gpr[2]);
+    MemoryInline::FlatWriteRam32(dst + 0x0Cu, 1u);
+    c.gpr[0] = 1u;
+    c.gpr[3] = 0u;
+    return c.lr;
+}
+
+template <uint32_t Addr, bool (*TryFn)(CpuContext*), bool SyncCr0, bool SyncXerCa = false>
+uint64_t DragoonMtxInlineHook(void*, void* state, uint64_t) {
+    static const int guard = FindGuardedFunctionIndex(Addr);
+    if (guard >= 0 && g_mkwGuestCodePatched[guard] != 0) [[unlikely]] {
+        return DRAGOON_ORIGINAL;
+    }
+    auto& c = *static_cast<CpuContext*>(state);
+    if (!TryFn(&c)) [[unlikely]] {
+        return DRAGOON_ORIGINAL;
+    }
+    if constexpr (SyncXerCa) {
+        c.dragoon_ca = (c.xer >> 29) & 1u;
+    }
+    if constexpr (SyncCr0) {
+        c.dragoon_cr[0] = dragoon_ppc_from_field(PpcCrvNibble(c.crv[0]));
+    }
+    return c.lr;
+}
+
 // Fast inline path for uncontended OSLockMutex (0x801DEBB4) and OSUnlockMutex (0x801DEC90).
 // Contended cases fall back to guest code (which calls OSSleepThread / OSWakeupThread HLEs).
 uint64_t DragoonOsLockMutexHook(void* user, void* state, uint64_t) {
     auto& c = *static_cast<CpuContext*>(state);
+    FlushWgp(c);
     const uint32_t mutexPtr = c.gpr[3];
     if (mutexPtr != 0u) {
         const uint32_t currentThread = MemoryInline::FlatRead32(0x800000E4u);
@@ -1604,6 +2117,7 @@ uint64_t DragoonOsLockMutexHook(void* user, void* state, uint64_t) {
 
 uint64_t DragoonOsUnlockMutexHook(void* user, void* state, uint64_t) {
     auto& c = *static_cast<CpuContext*>(state);
+    FlushWgp(c);
     const uint32_t mutexPtr = c.gpr[3];
     if (mutexPtr != 0u && MemoryInline::FlatRead32(mutexPtr + 0x00u) != 0u) {
         // Wait queue is non-empty; check if this unlock will release the mutex.
@@ -1668,25 +2182,32 @@ bool IsLeafIntHle(const TranslatedFunctionInfo* info) {
     if (addr == 0x801DCF10u ||  // OSDisableInterrupts
         addr == 0x801DCF24u ||  // OSEnableInterrupts
         addr == 0x801DCF38u ||  // OSRestoreInterrupts
+        addr == 0x801D536Cu ||  // OS__GetConsoleType_HLE
+        addr == 0x801D68F8u ||  // OSSetAlarm_HLE
         addr == 0x801D76BCu ||  // DCInvalidateRange
         addr == 0x801D76E8u ||  // DCFlushRange
         addr == 0x801D7748u ||  // DCFlushRangeNoSync
         addr == 0x801E1B54u ||  // __OSGetSystemTime
+        addr == 0x801E98B0u ||  // VIFlush_HLE
         addr == 0x801FAC98u ||  // DVDGetDriveStatus
+        addr == 0x801FC228u ||  // DVDCompareDiskID_HLE
+        addr == 0x801FEC04u ||  // AIInitDMA_HLE
         addr == 0x801FECA8u ||  // AIGetDMABytesLeft
         addr == 0x8020981Cu ||  // DSPCheckMailToDSP
-        addr == 0x80209850u) {  // DSPSendMailToDSP
+        addr == 0x80209850u ||  // DSPSendMailToDSP
+        addr == 0x80215C54u ||  // PAD__Reset_HLE
+        addr == 0x8021A024u ||  // WPADProbe_HLE
+        addr == 0x80227728u) {  // KPAD__Read_HLE
         return true;
     }
-    // Pure leaf GX state/FIFO setters only (exclude DVD at 0x801F6xxx, GXInit, CopyDisp/CopyTex,
+    // Pure leaf GX state/FIFO setters only (exclude DVD at 0x801F6xxx, GXInit, CopyDisp,
     // DrawDone/FinishInterruptHandler, and GXBegin outside DetClock).
     if (addr >= 0x801ED700u && addr < 0x801F6000u && info->name &&
         (std::strncmp(info->name, "GX", 2) == 0 || std::strncmp(info->name, "__GX", 4) == 0)) {
         if (addr == 0x801ED908u ||  // GXInit
-            addr == 0x801F0A30u ||  // GXDrawDone
+            addr == 0x801F0A30u ||  // GXDrawDone (can invoke DrawDone callback via GXFinishInterruptHandler)
             addr == 0x801F0D2Cu ||  // GXFinishInterruptHandler
             addr == 0x801F1D24u ||  // GXCopyDisp
-            addr == 0x801F1E60u ||  // GXCopyTex
             addr == 0x801F1088u ||  // GXBegin (promoted dynamically when DetClock::Enabled())
             IsLeafFloatGxHle(addr)) {
             return false;
@@ -1748,10 +2269,73 @@ void Initialize() {
     regs.reserve = static_cast<uint32_t>(offsetof(CpuContext, dragoon_reserve));
     regs.reserved = static_cast<uint32_t>(offsetof(CpuContext, dragoon_reserved));
 
-    // Checked 512 MiB window covering BOTH MEM1 (0x80000000..0x87FFFFFF) and MEM2 (0x90000000..0x94FFFFFF)
-    // in Emissary's lean 1 GiB window, with dirty marks wired directly into BrawlDirtyMemory::leanBlocks.
+    // Guarded 512 MiB contiguous window (0x80000000..0x9FFFFFFF) placed below 2 GiB when available,
+    // aliasing MEM1/MEM2/Uncached/LockedCache via shared memfds and leaving WGP/MMIO PROT_NONE.
+    g_useGuarded = false;
+    g_guardedStart = nullptr;
+    g_guardedLow = 0;
+#if defined(__linux__)
+    if (std::getenv("BRAWL_DRAGOON_NO_GUARDED") == nullptr) {
+        const auto& fds = Memory::GetDragoonBackingFds();
+        if (fds.mem1Data >= 0 && fds.mem1Dirty >= 0 && fds.mem2Data >= 0 && fds.mem2Dirty >= 0 && fds.lcData >= 0) {
+            g_guarded = dragoon_guarded_new(0x20000000u, 0x80000000u);
+            if (g_guarded) {
+                uint8_t* const start = dragoon_guarded_start(g_guarded);
+                const uint32_t low = dragoon_guarded_low(g_guarded);
+                // Mark the whole 512 MiB window PROT_NONE first so unmapped holes (0x88.., 0x95..) fault safely.
+                bool ok = (mprotect(start, 0x20000000u, PROT_NONE) == 0);
+                const auto mapBank = [&](size_t off, size_t len, int fd) {
+                    if (!ok) return;
+                    void* p = mmap(start + off, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+                    if (p != start + off) ok = false;
+                };
+                // MEM1 cached (0x80..0x87) & uncached (0xC0..0xC7): 4 x 32 MiB mirrors.
+                for (size_t m = 0; m < 4u; ++m) {
+                    mapBank(m * Memory::kMem1BankSize, Memory::kMem1BankSize, fds.mem1Data);
+                    mapBank(0x40000000u + m * Memory::kMem1BankSize, Memory::kMem1BankSize, fds.mem1Data);
+                }
+                // MEM2 cached (0x90..0x94) & uncached (0xD0..0xD4): 80 MiB.
+                mapBank(0x10000000u, Memory::kMem2Size, fds.mem2Data);
+                mapBank(0x50000000u, Memory::kMem2Size, fds.mem2Data);
+                // Locked Cache (0xE0000000..0xE003FFFF): 256 KiB (0x4C..0x4E WGP/MMIO remains PROT_NONE).
+                mapBank(0x60000000u, Memory::kLockedCacheSize, fds.lcData);
+
+                if (ok) {
+                    // Sanity-check shared aliasing against Emissary's lean window.
+                    const auto checkAlias = [&](size_t gOff, size_t lOff) {
+                        uint8_t* const gPtr = start + gOff;
+                        uint8_t* const lPtr = MemoryInline::g_leanBase + lOff;
+                        const uint8_t orig = *lPtr;
+                        *gPtr = static_cast<uint8_t>(orig ^ 0xA5u);
+                        const bool same = (*lPtr == static_cast<uint8_t>(orig ^ 0xA5u));
+                        *gPtr = orig;
+                        return same;
+                    };
+                    ok = checkAlias(0x00000000u, 0x00000000u) &&
+                         checkAlias(0x10000000u, 0x10000000u) &&
+                         checkAlias(0x60000000u, 0x20000000u);
+                }
+                if (ok) {
+                    g_guardedStart = start;
+                    g_guardedLow = (std::getenv("BRAWL_DRAGOON_NO_LOW") == nullptr) ? low : 0u;
+                    g_useGuarded = true;
+                } else {
+                    dragoon_guarded_free(g_guarded);
+                    g_guarded = nullptr;
+                }
+            }
+        }
+    }
+#endif
+
     dragoon_marks dirty{};
-    dirty.table = static_cast<int32_t>(MemoryInline::kLeanDirtyOffset);
+    if (g_useGuarded) {
+#if defined(__linux__)
+        dirty.table = static_cast<int32_t>(kSparseDirtyOffset);
+#endif
+    } else {
+        dirty.table = static_cast<int32_t>(MemoryInline::kLeanDirtyOffset);
+    }
     dirty.shift = 6u;
     dirty.beyond = 0u;
 
@@ -1762,30 +2346,29 @@ void Initialize() {
     wgp.end = static_cast<int32_t>(offsetof(CpuContext, dragoon_pipe_end));
     const bool usePipe = (std::getenv("BRAWL_DRAGOON_NO_PIPE") == nullptr);
 
-    // Checked memory window covering MEM1 (0x80..87), MEM2 (0x90..97), uncached MEM1/2 (0xC0..C7, 0xD0..D7),
-    // AND Locked Cache (0xE0..E7) in Emissary's 1 GiB lean window (mask 0x3FFFFFFF), while excluding
-    // WGP (0xCC008000) and MMIO (0xCC/0xCD: bit 27 == 1) and unmapped (< 0x80000000: bit 31 == 0).
+    // Contiguous single-piece window (0x80000000..0x9FFFFFFF) enables Dragoon's bias(), wrap_safe_32(),
+    // range-check & dirty-mark coalescing, guarded zero-check RAM loads/stores, forward_guarded, and low-memory addressing.
     dragoon_ppc_memory mem{};
-    mem.check_mask = 0x88000000u;
+    mem.check_mask = 0xE0000000u;
     mem.check_value = 0x80000000u;
-    mem.offset_mask = 0x3FFFFFFFu;
+    mem.offset_mask = 0x1FFFFFFFu;
     mem.load = DragoonSlowLoad;
     mem.store = DragoonSlowStore;
     mem.fast_store = DragoonFastStore;
     mem.pipe = usePipe ? &wgp : nullptr;
 #if MKW_LEAN_DIRTY_MARKS
     mem.dirty = &dirty;
-    mem.dirty_in_memory = true;
+    mem.dirty_in_memory = !g_useGuarded;
 #else
     mem.dirty = nullptr;
     mem.dirty_in_memory = false;
 #endif
     mem.has_msr = true;
     mem.msr = static_cast<uint32_t>(offsetof(CpuContext, msr));
-    mem.has_pending = false;
-    mem.pending = 0u;
-    mem.guarded = false;
-    mem.low = 0u;
+    mem.has_pending = true;
+    mem.pending = static_cast<uint32_t>(offsetof(CpuContext, dragoon_irq_pending));
+    mem.guarded = g_useGuarded;
+    mem.low = g_guardedLow;
 
     const dragoon_compute estimates[2] = {DragoonFres, DragoonFrsqrte};
     g_engine = dragoon_ppc_memory_new(&opts, &regs, estimates, &mem);
@@ -1794,6 +2377,50 @@ void Initialize() {
     }
 
     dragoon_hook_stop(g_engine, kReturnSentinel, kReasonReturn);
+
+    const bool noG3dCalc = (std::getenv("BRAWL_DRAGOON_NO_G3D_CALC") != nullptr);
+    const bool noMtx = (std::getenv("BRAWL_DRAGOON_NO_MTX") != nullptr);
+    const bool noLcHooks = (std::getenv("BRAWL_DRAGOON_NO_LC_HOOKS") != nullptr);
+    const bool noMemcpy = (std::getenv("BRAWL_DRAGOON_NO_MEMCPY") != nullptr);
+    const auto nativeNeedsFloatCr = [](const TranslatedFunctionInfo* info) -> bool {
+        if (!info || !info->name) return true;
+        const uint32_t a = info->address;
+        if (a == 0x801A5414u ||  // G3dCalc_CalcSkinning (integer/memory/PSMTX only)
+            a == 0x801E1364u ||  // OSResumeThread_HLE
+            a == 0x801E15FCu ||  // OSSuspendThread_HLE
+            a == 0x801E187Cu ||  // OSWakeupThread_HLE
+            a == 0x801D68F8u ||  // OSSetAlarm_HLE
+            a == 0x8020AB58u ||  // NANDWrite_HLE
+            a == 0x80213090u ||  // NAND_IOS_Ioctlv_Entry_HLE
+            a == 0x801F0A30u ||  // GX__DrawDone_HLE
+            a == 0x801F1D24u ||  // GX__CopyDisp_HLE
+            a == 0x801FEC04u ||  // AIInitDMA_HLE
+            a == 0x801DE1BCu ||  // OS__ReceiveMessage_HLE
+            a == 0x801DE0F4u ||  // OS__SendMessage_HLE
+            a == 0x801E892Cu ||  // VIWaitForRetrace_HLE
+            a == 0x801E99C4u ||  // VISetNextFrameBuffer_HLE
+            a == 0x80215FC4u ||  // PAD__Read_HLE
+            a == 0x801FC228u) {  // DVDCompareDiskID_HLE
+            return false;
+        }
+        return true;
+    };
+    const auto nativeCanYield = [](const TranslatedFunctionInfo* info) -> bool {
+        if (!info) return true;
+        const uint32_t a = info->address;
+        if (a == 0x801A3D68u ||  // G3dCalc_CalcViewLC
+            a == 0x801A5414u ||  // G3dCalc_CalcSkinning
+            a == 0x8020AB58u ||  // NANDWrite_HLE
+            a == 0x80213090u ||  // NAND_IOS_Ioctlv_Entry_HLE
+            a == 0x801F1D24u ||  // GX__CopyDisp_HLE
+            a == 0x801FEC04u ||  // AIInitDMA_HLE
+            a == 0x801E99C4u ||  // VISetNextFrameBuffer_HLE
+            a == 0x80215FC4u ||  // PAD__Read_HLE
+            a == 0x801FC228u) {  // DVDCompareDiskID_HLE
+            return false;
+        }
+        return true;
+    };
 
     // Install Dragoon hooks for every registered native HLE override.
     // Verified pure leaf HLEs use dragoon_hook_call (no dragoon_run exit, no mutex, no full FP/CR sync).
@@ -1805,8 +2432,26 @@ void Initialize() {
         for (const TranslatedFunctionInfo* info : natives) {
             if (!info || !info->rawCpuInvoker) continue;
             const uint32_t addr = info->address;
+            if (noG3dCalc && (addr == 0x801A3D68u || addr == 0x801A5414u)) {
+                continue;
+            }
             if (IsLeafNoopHle(addr)) {
                 dragoon_hook_call(g_engine, addr, DragoonNoopHook, nullptr);
+                ++inlineHooks;
+            } else if (addr == 0x801DCF10u) {
+                dragoon_hook_call(g_engine, addr, DragoonOsDisableIntHook, nullptr);
+                ++inlineHooks;
+            } else if (addr == 0x801DCF24u) {
+                dragoon_hook_call(g_engine, addr, DragoonOsEnableIntHook, nullptr);
+                ++inlineHooks;
+            } else if (addr == 0x801DCF38u) {
+                dragoon_hook_call(g_engine, addr, DragoonOsRestoreIntHook, nullptr);
+                ++inlineHooks;
+            } else if (addr == 0x80202A58u) {
+                dragoon_hook_call(g_engine, addr, DragoonAxfxInlineHook<AXFXReverbHiExpCallback_TryInline>, nullptr);
+                ++inlineHooks;
+            } else if (addr == 0x80203A10u) {
+                dragoon_hook_call(g_engine, addr, DragoonAxfxInlineHook<AXFXDelayCallback_TryInline>, nullptr);
                 ++inlineHooks;
             } else if (addr == 0x801E1B34u) {
                 dragoon_hook_call(g_engine, addr, DragoonOsGetTimeHook, const_cast<TranslatedFunctionInfo*>(info));
@@ -1827,6 +2472,8 @@ void Initialize() {
                 HookSlot& slot = GetOrCreateSlotLocked(addr);
                 slot.kind = HookKind::NativeHle;
                 slot.nativeInfo = info;
+                slot.syncFloatCr = nativeNeedsFloatCr(info);
+                slot.canYield = nativeCanYield(info);
                 slot.active = true;
                 SyncSlotLocked(slot);
             }
@@ -1834,16 +2481,77 @@ void Initialize() {
         }
     }
 
-    // Inline Locked-Cache DMA store helpers (ut::LC::StoreBlocks and LCStoreBlocks).
-    dragoon_hook_call(g_engine, 0x8015D8BCu, DragoonLcStoreBlocksHook, nullptr);
-    dragoon_hook_call(g_engine, 0x801D7974u, DragoonLcStoreBlocksHook, nullptr);
-    inlineHooks += 2u;
+    // Inline Locked-Cache DMA helpers (ut::LC::StoreBlocks, LCLoadBlocks, LCStoreBlocks),
+    // OSGetTick, PPCMfhid2, LCQueueLength/Wait, OSSaveContext, and SIMD PSMTX* routines.
+    if (!noLcHooks) {
+        dragoon_hook_call(g_engine, 0x8015D8BCu, DragoonLcStoreBlocksHook, nullptr);
+        dragoon_hook_call(g_engine, 0x801D7950u, DragoonLcLoadBlocksHook, nullptr);
+        dragoon_hook_call(g_engine, 0x801D7974u, DragoonLcStoreBlocksHook, nullptr);
+        dragoon_hook_call(g_engine, 0x801D7AD8u, DragoonLcQueueLengthHook, nullptr);
+        dragoon_hook_call(g_engine, 0x801D7AE4u, DragoonLcQueueWaitHook, nullptr);
+        inlineHooks += 5u;
+    }
+    dragoon_hook_call(g_engine, 0x801D5134u, DragoonPpcMfhid2Hook, nullptr);
+    dragoon_hook_call(g_engine, 0x801E1B4Cu, DragoonOsGetTickHook, nullptr);
+    dragoon_hook_call(g_engine, 0x801D8034u, DragoonOsSaveContextHook, nullptr);
+    inlineHooks += 3u;
+    if (!noMtx) {
+        dragoon_hook_call(g_engine, 0x801EC184u, DragoonMtxInlineHook<0x801EC184u, BrawlMtx_TryPSMTXCopy, false>, nullptr);
+        dragoon_hook_call(g_engine, 0x801EC1B8u, DragoonMtxInlineHook<0x801EC1B8u, BrawlMtx_TryPSMTXConcat, false>, nullptr);
+        dragoon_hook_call(g_engine, 0x801EC284u, DragoonMtxInlineHook<0x801EC284u, BrawlMtx_TryPSMTXConcatArray, false>, nullptr);
+        dragoon_hook_call(g_engine, 0x801EC41Cu, DragoonMtxInlineHook<0x801EC41Cu, BrawlMtx_TryPSMTXInverse, true>, nullptr);
+        inlineHooks += 4u;
+    }
+    if (!noMemcpy) {
+        dragoon_hook_call(g_engine, 0x80004338u, DragoonMtxInlineHook<0x80004338u, G3dCalc_TryMemcpy, true, true>, nullptr);
+        dragoon_hook_call(g_engine, 0x80004388u, DragoonMtxInlineHook<0x80004388u, G3dCalc_TryFillMem, false, false>, nullptr);
+        dragoon_hook_call(g_engine, 0x80162C04u, DragoonMtxInlineHook<0x80162C04u, G3dCalc_TryMtx44Copy, false, false>, nullptr);
+        inlineHooks += 3u;
+    }
+
+    if (std::getenv("BRAWL_DRAGOON_SEEN") != nullptr) {
+        dragoon_seen(g_engine, 0x80000000u, 0x01800000u / 4u);
+    }
 
     SyncRuntimeHooks();
+
+    SnapshotPristineDolGuards();
 
     // Ensure rollback memory saves/restores track and check only modified guest code lines.
     BrawlDirtyMemory::consumingMarks = [](uint32_t seq) { CheckDirtyCodeImpl(seq); };
     BrawlDirtyMemory::restoredMarks = [](uint32_t snapshotSeq) { OnMarksRestored(snapshotSeq); };
+    BrawlDirtyMemory::restoringMarks = [](uint32_t snapshotSeq) {
+        t_pendingRestoreSeq = snapshotSeq;
+        t_hasPendingRestore = true;
+    };
+    BrawlDirtyMemory::restoredWritten = []() {
+        if (t_hasPendingRestore) {
+            t_hasPendingRestore = false;
+            OnMarksRestored(t_pendingRestoreSeq);
+        }
+    };
+    BrawlDirtyMemory::recheckUntrackedMark = [](uint32_t mark) {
+        if (!g_engine || !MemoryInline::g_leanBase) return;
+        const uint32_t canonPage = (mark << 6) & ~0xFFFu;
+        const uint32_t pageIdx = canonPage >> 12;
+        if (CodePage* const page = g_codePageByIdx[pageIdx].load(std::memory_order_acquire)) {
+            const uint32_t lineIdx = mark & 63u;
+            if ((page->codeLineMask.load(std::memory_order_relaxed) & (1ull << lineIdx)) != 0u) {
+                if (t_inGeckoPass) {
+                    t_deferredCodeMarks.push_back(mark);
+                    return;
+                }
+                const uint32_t off = lineIdx << 6;
+                const uint8_t* const guest = MemoryInline::g_leanBase + canonPage + off;
+                if (std::memcmp(guest, page->shadow + off, 64u) != 0) {
+                    std::memcpy(page->shadow + off, guest, 64u);
+                    const uint32_t lineAddr = page->guestAddr + off;
+                    RefreshPristineDolGuards(lineAddr, 64u);
+                    dragoon_check(g_engine, lineAddr, 64u);
+                }
+            }
+        }
+    };
 
     // Precompile the DOL entry point so boot starts warm.
     const uint64_t entryPc = DolEntryPoint();
@@ -1852,7 +2560,9 @@ void Initialize() {
 
     RT_LOG(RT_TAG_RUNTIME) << "[dragoon] Engine initialized (" << installed << " HLE hooks, " << inlineHooks
                            << " inline call hooks, " << (opts.memory >> 20) << " MiB code cache, " << opts.threads
-                           << " compiler threads, liveness=" << opts.liveness
+                           << " compiler threads, guarded=" << (g_useGuarded ? 1 : 0)
+                           << ", low=0x" << std::hex << g_guardedLow << std::dec
+                           << ", liveness=" << opts.liveness
                            << ", isolated=" << (opts.isolated ? 1 : 0)
                            << ", pipe=" << (usePipe ? 1 : 0) << ")" << std::endl;
 }
@@ -1864,6 +2574,13 @@ void Shutdown() {
     }
     dragoon_free(g_engine);
     g_engine = nullptr;
+    if (g_guarded) {
+        dragoon_guarded_free(g_guarded);
+        g_guarded = nullptr;
+        g_guardedStart = nullptr;
+        g_guardedLow = 0;
+        g_useGuarded = false;
+    }
 }
 
 void RunCall(CpuContext* ctx, uint32_t target) {
@@ -1951,6 +2668,17 @@ void SyncRuntimeHooks() {
     InstallPcHookLocked(0x8002A210u, HookKind::PcRollbackUpdateSystem, rollback && !core);
     InstallPcHookLocked(0x80029438u, HookKind::PcRollbackAnchorPads, rollback);
     InstallPcHookLocked(0x800018A8u, HookKind::PcGeckoHandler, true);
+    InstallPcHookLocked(0x801A64B0u, HookKind::G3dNativeDraw, g_mkwNativeHook[0] != nullptr);
+    if (auto it = g_hookByAddr.find(0x800018A8u); it != g_hookByAddr.end()) {
+        g_hookSlots[it->second].canYield = false;
+    }
+    for (uint32_t fastPc : {0x801A64B0u, 0x800172D0u, 0x8001730Cu,
+                            0x801C9AACu, 0x801C9B54u, 0x801C9BFCu, 0x801C9C70u, 0x801BC684u}) {
+        if (auto it = g_hookByAddr.find(fastPc); it != g_hookByAddr.end()) {
+            g_hookSlots[it->second].syncFloatCr = false;
+            g_hookSlots[it->second].canYield = false;
+        }
+    }
     // In deterministic mode, GXBegin never pumps deferred VI callbacks and is a pure leaf HLE.
     if (DetClock::Enabled()) {
         if (const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(0x801F1088u);
@@ -2007,9 +2735,15 @@ void LogStats() {
             std::sort(top.rbegin(), top.rend());
             for (size_t i = 0; i < std::min<size_t>(15, top.size()); ++i) {
                 const uint32_t key = top[i].second;
-                RT_LOGF(RT_TAG_RUNTIME, "[dragoon] interp op=%u xo=%u count=%llu sample_pc=0x%08X\n",
-                        key >> 16, key & 0xFFFFu, static_cast<unsigned long long>(top[i].first),
-                        g_diagInterpSamplePc[key]);
+                if (key >= (1u << 22)) {
+                    RT_LOGF(RT_TAG_RUNTIME, "[dragoon] interp op=%u xo=%u spr=%u count=%llu sample_pc=0x%08X\n",
+                            key >> 22, (key >> 12) & 1023u, key & 0xFFFu, static_cast<unsigned long long>(top[i].first),
+                            g_diagInterpSamplePc[key]);
+                } else {
+                    RT_LOGF(RT_TAG_RUNTIME, "[dragoon] interp op=%u xo=%u count=%llu sample_pc=0x%08X\n",
+                            key >> 16, key & 0xFFFFu, static_cast<unsigned long long>(top[i].first),
+                            g_diagInterpSamplePc[key]);
+                }
             }
         }
         {
@@ -2019,9 +2753,9 @@ void LogStats() {
             std::sort(top.rbegin(), top.rend());
             for (size_t i = 0; i < std::min<size_t>(20, top.size()); ++i) {
                 const auto it = g_hookByAddr.find(top[i].second);
-                const char* name = (it != g_hookByAddr.end() && g_hooks[it->second].nativeInfo &&
-                                    g_hooks[it->second].nativeInfo->name)
-                                       ? g_hooks[it->second].nativeInfo->name
+                const char* name = (it != g_hookByAddr.end() && g_hookSlots[it->second].nativeInfo &&
+                                    g_hookSlots[it->second].nativeInfo->name)
+                                       ? g_hookSlots[it->second].nativeInfo->name
                                        : "pc_hook";
                 RT_LOGF(RT_TAG_RUNTIME, "[dragoon] hook 0x%08X (%s) count=%llu\n",
                         top[i].second, name, static_cast<unsigned long long>(top[i].first));

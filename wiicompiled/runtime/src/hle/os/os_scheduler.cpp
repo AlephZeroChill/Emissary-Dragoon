@@ -586,16 +586,16 @@ extern "C" void OSUnlockMutex_HLE(CpuContext* ctx)
             MemoryInline::FlatWrite32(mutexPtr + kMutexCountOffset, count);
             if (count == 0) {
                 UnlinkMutexFromThread(currentThread, mutexPtr);
-                ::Memory::Write32(mutexPtr + kMutexOwnerOffset, 0);
+                MemoryInline::FlatWrite32(mutexPtr + kMutexOwnerOffset, 0);
 
                 const int32_t effectivePriority =
-                    static_cast<int32_t>(::Memory::Read32(currentThread + kThreadPriorityOffset));
+                    static_cast<int32_t>(MemoryInline::FlatRead32(currentThread + kThreadPriorityOffset));
                 const int32_t basePriority =
-                    static_cast<int32_t>(::Memory::Read32(currentThread + kThreadBasePriorityOffset));
+                    static_cast<int32_t>(MemoryInline::FlatRead32(currentThread + kThreadBasePriorityOffset));
                 if (effectivePriority < basePriority) {
                     const int32_t recomputedPriority = ComputeThreadEffectivePriority(currentThread);
-                    ::Memory::Write32(currentThread + kThreadPriorityOffset,
-                                      static_cast<uint32_t>(recomputedPriority));
+                    MemoryInline::FlatWrite32(currentThread + kThreadPriorityOffset,
+                                              static_cast<uint32_t>(recomputedPriority));
                 }
 
                 cpu->gpr[3] = mutexPtr;

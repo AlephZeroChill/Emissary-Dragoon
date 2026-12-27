@@ -7,6 +7,7 @@
 
 #include "abi_bridge.h"
 #include "audio_backend.h"
+#include "axfx_async.h"
 #include "brawl_dirty_memory.h"
 #include "brawl_snapshot_store.h"
 #include "brawl_write_watch.h"
@@ -150,6 +151,7 @@ void SnapshotRegions(const uint32_t* addrs, const uint32_t* sizes, size_t count)
 }
 
 void SnapshotSave(int key) {
+    AxfxAsync::Join();
     auto& s = s_snap;
     if (!s.store) return;
     auto read = [cursor = size_t{0}](size_t offset, uint8_t* out, size_t n) mutable { s_snap.Transfer<false>(cursor, offset, out, n); };
@@ -167,6 +169,7 @@ void SnapshotSave(int key) {
 }
 
 void SnapshotRestore(int key) {
+    AxfxAsync::Join();
     auto& s = s_snap;
     if (!s.store) return;
     // The restore rewrites guest memory that GX work already handed over may still read: the g3d native draw worker

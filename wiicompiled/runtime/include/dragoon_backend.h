@@ -51,4 +51,10 @@ void SyncRuntimeHooks();
 // Log Dragoon engine statistics (called on shutdown or when BRAWL_DRAGOON_STATS=1).
 void LogStats();
 
+// Pristine DOL guard tracking for native HLE bodies (g3d_native, g3d_calc, mtx, axfx, gecko_handler).
+void SnapshotPristineDolGuards();
+void RefreshPristineDolGuards(uint32_t start, uint32_t bytes);
+int FindGuardedFunctionIndex(uint32_t addr) noexcept;
+bool IsGuardedFunctionPatched(uint32_t addr);
+
 }  // namespace DragoonBackend
