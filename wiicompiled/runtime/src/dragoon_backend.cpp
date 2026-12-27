@@ -2501,8 +2501,83 @@ void Initialize() {
         return true;
     };
 
+    // Helper to register inline hooks with explicit state read/write ranges (skips syncing untouched FPRs/CRs).
+    const auto installHookRanges = [](uint32_t addr, dragoon_replacement fn, void* user,
+                                      const dragoon_state_range* reads, size_t readCount,
+                                      const dragoon_state_range* writes, size_t writeCount) {
+#if defined(__EMSCRIPTEN__)
+        (void)reads;
+        (void)readCount;
+        (void)writes;
+        (void)writeCount;
+        dragoon_hook_call(g_engine, addr, fn, user);
+#else
+        dragoon_hook_call_ranges(g_engine, addr, fn, user, reads, readCount, writes, writeCount);
+#endif
+    };
+    const auto kRangeLr = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, lr)), 4u};
+    const auto kRangeR3 = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, gpr[3])), 4u};
+    const auto kRangeR4 = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, gpr[4])), 4u};
+    const auto kRangeR6 = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, gpr[6])), 4u};
+    const auto kRangeR3_5 = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, gpr[3])), 12u};
+    const auto kRangeGprs = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, gpr)),
+                                                static_cast<uint32_t>(sizeof(CpuContext::gpr))};
+    const auto kRangeCtr = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, ctr)), 4u};
+    const auto kRangeCr0 = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, dragoon_cr[0])), 8u};
+    const auto kRangeCrs = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, dragoon_cr)),
+                                               static_cast<uint32_t>(sizeof(CpuContext::dragoon_cr))};
+    const auto kRangeCa = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, dragoon_ca)), 4u};
+    const auto kRangeF1 = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, dragoon_fpr[1])), 16u};
+    const auto kRangeF2 = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, dragoon_fpr[2])), 16u};
+    const auto kRangeF1_6 = dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, dragoon_fpr[1])), 6u * 16u};
+    const auto kRangeF29_31 =
+        dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, dragoon_fpr[29])), 3u * 16u};
+
+    const dragoon_state_range kNoopReads[] = {kRangeLr};
+    const dragoon_state_range kEmptyRange[] = {{0u, 0u}};
+    const dragoon_state_range kRetR3Writes[] = {kRangeR3};
+    const dragoon_state_range kRestoreIntReads[] = {kRangeR3, kRangeLr};
+    const dragoon_state_range kLcReads[] = {kRangeR3_5, kRangeLr};
+    const dragoon_state_range kLcLoadWrites[] = {kRangeR4, kRangeR6};
+    const dragoon_state_range kLcStoreWrites[] = {kRangeR3, kRangeR6};
+    const dragoon_state_range kIntGprReads[] = {kRangeGprs, kRangeLr, kRangeCtr};
+    const dragoon_state_range kFloatGxReads[] = {kRangeGprs, kRangeLr, kRangeCtr, kRangeF1_6};
+    const dragoon_state_range kFloatGxWrites[] = {kRangeGprs, kRangeLr, kRangeCtr, kRangeF1};
+    const dragoon_state_range kSaveCtxReads[] = {kRangeGprs, kRangeLr, kRangeCtr, kRangeCrs, kRangeCa};
+    const dragoon_state_range kSaveCtxWrites[] = {
+        dragoon_state_range{static_cast<uint32_t>(offsetof(CpuContext, gpr[0])), 4u}, kRangeR3};
+
+    const auto installMtxHook = [&](uint32_t addr, dragoon_replacement fn, bool syncCr0, bool syncCa) {
+        dragoon_state_range writes[5];
+        size_t wn = 0;
+        writes[wn++] = kRangeGprs;
+        writes[wn++] = kRangeCtr;
+        if (syncCr0) writes[wn++] = kRangeCr0;
+        if (syncCa) writes[wn++] = kRangeCa;
+        installHookRanges(addr, fn, nullptr, kIntGprReads, 3u, writes, wn);
+    };
+    const auto installFpLeafHook = [&](uint32_t addr, dragoon_replacement fn, bool readF1, bool writeF1, bool writeF2,
+                                       bool syncCr0, bool syncCa, bool readF29_31 = false) {
+        dragoon_state_range reads[5];
+        size_t rn = 0;
+        reads[rn++] = kRangeGprs;
+        reads[rn++] = kRangeLr;
+        reads[rn++] = kRangeCtr;
+        if (readF1) reads[rn++] = kRangeF1;
+        if (readF29_31) reads[rn++] = kRangeF29_31;
+        dragoon_state_range writes[6];
+        size_t wn = 0;
+        writes[wn++] = kRangeGprs;
+        writes[wn++] = kRangeCtr;
+        if (writeF1) writes[wn++] = kRangeF1;
+        if (writeF2) writes[wn++] = kRangeF2;
+        if (syncCr0) writes[wn++] = kRangeCr0;
+        if (syncCa) writes[wn++] = kRangeCa;
+        installHookRanges(addr, fn, nullptr, reads, rn, writes, wn);
+    };
+
     // Install Dragoon hooks for every registered native HLE override.
-    // Verified pure leaf HLEs use dragoon_hook_call (no dragoon_run exit, no mutex, no full FP/CR sync).
+    // Verified pure leaf HLEs use dragoon_hook_call_ranges (no dragoon_run exit, no mutex, minimal register sync).
     const auto natives = TranslatedFunctionRegistry::AllRegisteredNatives();
     size_t installed = 0;
     size_t inlineHooks = 0;
@@ -2515,37 +2590,44 @@ void Initialize() {
                 continue;
             }
             if (IsLeafNoopHle(addr)) {
-                dragoon_hook_call(g_engine, addr, DragoonNoopHook, nullptr);
+                installHookRanges(addr, DragoonNoopHook, nullptr, kNoopReads, 1u, kEmptyRange, 0u);
                 ++inlineHooks;
             } else if (addr == 0x801DCF10u) {
-                dragoon_hook_call(g_engine, addr, DragoonOsDisableIntHook, nullptr);
+                installHookRanges(addr, DragoonOsDisableIntHook, nullptr, kNoopReads, 1u, kRetR3Writes, 1u);
                 ++inlineHooks;
             } else if (addr == 0x801DCF24u) {
-                dragoon_hook_call(g_engine, addr, DragoonOsEnableIntHook, nullptr);
+                installHookRanges(addr, DragoonOsEnableIntHook, nullptr, kNoopReads, 1u, kRetR3Writes, 1u);
                 ++inlineHooks;
             } else if (addr == 0x801DCF38u) {
-                dragoon_hook_call(g_engine, addr, DragoonOsRestoreIntHook, nullptr);
+                installHookRanges(addr, DragoonOsRestoreIntHook, nullptr, kRestoreIntReads, 2u, kRetR3Writes, 1u);
                 ++inlineHooks;
             } else if (addr == 0x80202A58u) {
-                dragoon_hook_call(g_engine, addr, DragoonAxfxInlineHook<AXFXReverbHiExpCallback_TryInline>, nullptr);
+                installHookRanges(addr, DragoonAxfxInlineHook<AXFXReverbHiExpCallback_TryInline>, nullptr, kIntGprReads,
+                                  3u, kIntGprReads, 3u);
                 ++inlineHooks;
             } else if (addr == 0x80203A10u) {
-                dragoon_hook_call(g_engine, addr, DragoonAxfxInlineHook<AXFXDelayCallback_TryInline>, nullptr);
+                installHookRanges(addr, DragoonAxfxInlineHook<AXFXDelayCallback_TryInline>, nullptr, kIntGprReads, 3u,
+                                  kIntGprReads, 3u);
                 ++inlineHooks;
             } else if (addr == 0x801E1B34u) {
-                dragoon_hook_call(g_engine, addr, DragoonOsGetTimeHook, const_cast<TranslatedFunctionInfo*>(info));
+                installHookRanges(addr, DragoonOsGetTimeHook, const_cast<TranslatedFunctionInfo*>(info), kIntGprReads,
+                                  3u, kIntGprReads, 3u);
                 ++inlineHooks;
             } else if (addr == 0x801DEBB4u) {
-                dragoon_hook_call(g_engine, addr, DragoonOsLockMutexHook, const_cast<TranslatedFunctionInfo*>(info));
+                installHookRanges(addr, DragoonOsLockMutexHook, const_cast<TranslatedFunctionInfo*>(info), kIntGprReads,
+                                  3u, kIntGprReads, 3u);
                 ++inlineHooks;
             } else if (addr == 0x801DEC90u) {
-                dragoon_hook_call(g_engine, addr, DragoonOsUnlockMutexHook, const_cast<TranslatedFunctionInfo*>(info));
+                installHookRanges(addr, DragoonOsUnlockMutexHook, const_cast<TranslatedFunctionInfo*>(info),
+                                  kIntGprReads, 3u, kIntGprReads, 3u);
                 ++inlineHooks;
             } else if (IsLeafFloatGxHle(addr)) {
-                dragoon_hook_call(g_engine, addr, DragoonLeafFloatHook, const_cast<TranslatedFunctionInfo*>(info));
+                installHookRanges(addr, DragoonLeafFloatHook, const_cast<TranslatedFunctionInfo*>(info), kFloatGxReads,
+                                  4u, kFloatGxWrites, 4u);
                 ++inlineHooks;
             } else if (IsLeafIntHle(info)) {
-                dragoon_hook_call(g_engine, addr, DragoonLeafIntHook, const_cast<TranslatedFunctionInfo*>(info));
+                installHookRanges(addr, DragoonLeafIntHook, const_cast<TranslatedFunctionInfo*>(info), kIntGprReads, 3u,
+                                  kIntGprReads, 3u);
                 ++inlineHooks;
             } else {
                 HookSlot& slot = GetOrCreateSlotLocked(addr);
@@ -2563,28 +2645,30 @@ void Initialize() {
     // Inline Locked-Cache DMA helpers (ut::LC::StoreBlocks, LCLoadBlocks, LCStoreBlocks),
     // OSGetTick, PPCMfhid2, LCQueueLength/Wait, OSSaveContext, and SIMD PSMTX* routines.
     if (!noLcHooks) {
-        dragoon_hook_call(g_engine, 0x8015D8BCu, DragoonLcStoreBlocksHook, nullptr);
-        dragoon_hook_call(g_engine, 0x801D7950u, DragoonLcLoadBlocksHook, nullptr);
-        dragoon_hook_call(g_engine, 0x801D7974u, DragoonLcStoreBlocksHook, nullptr);
-        dragoon_hook_call(g_engine, 0x801D7AD8u, DragoonLcQueueLengthHook, nullptr);
-        dragoon_hook_call(g_engine, 0x801D7AE4u, DragoonLcQueueWaitHook, nullptr);
+        installHookRanges(0x8015D8BCu, DragoonLcStoreBlocksHook, nullptr, kLcReads, 2u, kLcStoreWrites, 2u);
+        installHookRanges(0x801D7950u, DragoonLcLoadBlocksHook, nullptr, kLcReads, 2u, kLcLoadWrites, 2u);
+        installHookRanges(0x801D7974u, DragoonLcStoreBlocksHook, nullptr, kLcReads, 2u, kLcStoreWrites, 2u);
+        installHookRanges(0x801D7AD8u, DragoonLcQueueLengthHook, nullptr, kNoopReads, 1u, kRetR3Writes, 1u);
+        installHookRanges(0x801D7AE4u, DragoonLcQueueWaitHook, nullptr, kNoopReads, 1u, kEmptyRange, 0u);
         inlineHooks += 5u;
     }
-    dragoon_hook_call(g_engine, 0x801D5134u, DragoonPpcMfhid2Hook, nullptr);
-    dragoon_hook_call(g_engine, 0x801E1B4Cu, DragoonOsGetTickHook, nullptr);
-    dragoon_hook_call(g_engine, 0x801D8034u, DragoonOsSaveContextHook, nullptr);
+    installHookRanges(0x801D5134u, DragoonPpcMfhid2Hook, nullptr, kNoopReads, 1u, kRetR3Writes, 1u);
+    installHookRanges(0x801E1B4Cu, DragoonOsGetTickHook, nullptr, kNoopReads, 1u, kRetR3Writes, 1u);
+    installHookRanges(0x801D8034u, DragoonOsSaveContextHook, nullptr, kSaveCtxReads, 5u, kSaveCtxWrites, 2u);
     inlineHooks += 3u;
     if (!noMtx) {
-        dragoon_hook_call(g_engine, 0x801EC184u, DragoonMtxInlineHook<0x801EC184u, BrawlMtx_TryPSMTXCopy, false>, nullptr);
-        dragoon_hook_call(g_engine, 0x801EC1B8u, DragoonMtxInlineHook<0x801EC1B8u, BrawlMtx_TryPSMTXConcat, false>, nullptr);
-        dragoon_hook_call(g_engine, 0x801EC284u, DragoonMtxInlineHook<0x801EC284u, BrawlMtx_TryPSMTXConcatArray, false>, nullptr);
-        dragoon_hook_call(g_engine, 0x801EC41Cu, DragoonMtxInlineHook<0x801EC41Cu, BrawlMtx_TryPSMTXInverse, true>, nullptr);
+        installMtxHook(0x801EC184u, DragoonMtxInlineHook<0x801EC184u, BrawlMtx_TryPSMTXCopy, false>, false, false);
+        installMtxHook(0x801EC1B8u, DragoonMtxInlineHook<0x801EC1B8u, BrawlMtx_TryPSMTXConcat, false>, false, false);
+        installMtxHook(0x801EC284u, DragoonMtxInlineHook<0x801EC284u, BrawlMtx_TryPSMTXConcatArray, false>, false,
+                       false);
+        installMtxHook(0x801EC41Cu, DragoonMtxInlineHook<0x801EC41Cu, BrawlMtx_TryPSMTXInverse, true>, true, false);
         inlineHooks += 4u;
     }
     if (!noMemcpy) {
-        dragoon_hook_call(g_engine, 0x80004338u, DragoonMtxInlineHook<0x80004338u, G3dCalc_TryMemcpy, true, true>, nullptr);
-        dragoon_hook_call(g_engine, 0x80004388u, DragoonMtxInlineHook<0x80004388u, G3dCalc_TryFillMem, false, false>, nullptr);
-        dragoon_hook_call(g_engine, 0x80162C04u, DragoonMtxInlineHook<0x80162C04u, G3dCalc_TryMtx44Copy, false, false>, nullptr);
+        installMtxHook(0x80004338u, DragoonMtxInlineHook<0x80004338u, G3dCalc_TryMemcpy, true, true>, true, true);
+        installMtxHook(0x80004388u, DragoonMtxInlineHook<0x80004388u, G3dCalc_TryFillMem, false, false>, false, false);
+        installMtxHook(0x80162C04u, DragoonMtxInlineHook<0x80162C04u, G3dCalc_TryMtx44Copy, false, false>, false,
+                       false);
         inlineHooks += 3u;
     }
 
@@ -2595,58 +2679,73 @@ void Initialize() {
         (std::getenv("BRAWL_DRAGOON_INTERP_HLES") != nullptr);
     if (enableInterpHles) {
         if (!noG3dCalc) {
-            dragoon_hook_call(g_engine, 0x801943DCu,
-                              DragoonFpLeafInlineHook<0x801943DCu, G3dCalc_TryKeyFVS32, true, true, true, false, false, false>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x8019426Cu,
-                              DragoonFpLeafInlineHook<0x8019426Cu, G3dCalc_TryKeyFVS48, true, true, true, false, false, false>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x80194140u,
-                              DragoonFpLeafInlineHook<0x80194140u, G3dCalc_TryKeyFVS96, true, true, true, false, false, false>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x801A7DBCu,
-                              DragoonMtxInlineHook<0x801A7DBCu, G3dCalc_TryCameraMtx, false, false>, nullptr);
-            dragoon_hook_call(g_engine, 0x801B6708u,
-                              DragoonFpLeafInlineHook<0x801B6708u, G3dCalc_TryLightSettingCopy, false, true, false, false, false, false>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x801A0DD8u,
-                              DragoonMtxInlineHook<0x801A0DD8u, G3dCalc_TryLightSlot, false, false>, nullptr);
-            dragoon_hook_call(g_engine, 0x801A7FC8u,
-                              DragoonFpLeafInlineHook<0x801A7FC8u, G3dCalc_TryEnvTexMtx, false, true, true, true, false, false>,
-                              nullptr);
+            installFpLeafHook(
+                0x801943DCu,
+                DragoonFpLeafInlineHook<0x801943DCu, G3dCalc_TryKeyFVS32, true, true, true, false, false, false>, true,
+                true, false, false, false);
+            installFpLeafHook(
+                0x8019426Cu,
+                DragoonFpLeafInlineHook<0x8019426Cu, G3dCalc_TryKeyFVS48, true, true, true, false, false, false>, true,
+                true, false, false, false);
+            installFpLeafHook(
+                0x80194140u,
+                DragoonFpLeafInlineHook<0x80194140u, G3dCalc_TryKeyFVS96, true, true, true, false, false, false>, true,
+                true, false, false, false);
+            installMtxHook(0x801A7DBCu, DragoonMtxInlineHook<0x801A7DBCu, G3dCalc_TryCameraMtx, false, false>, false,
+                           false);
+            installFpLeafHook(
+                0x801B6708u,
+                DragoonFpLeafInlineHook<0x801B6708u, G3dCalc_TryLightSettingCopy, false, true, false, false, false,
+                                        false>,
+                false, true, false, false, false);
+            installMtxHook(0x801A0DD8u, DragoonMtxInlineHook<0x801A0DD8u, G3dCalc_TryLightSlot, false, false>, false,
+                           false);
+            installFpLeafHook(
+                0x801A7FC8u,
+                DragoonFpLeafInlineHook<0x801A7FC8u, G3dCalc_TryEnvTexMtx, false, true, true, true, false, false>,
+                false, true, true, false, false);
             inlineHooks += 7u;
         }
         if (!noMtx) {
-            dragoon_hook_call(g_engine, 0x80400AB8u,
-                              DragoonFpLeafInlineHook<0x80400AB8u, BrawlMtx_TryTan, true, true, false, false, false, false>,
-                              nullptr);
+            installFpLeafHook(
+                0x80400AB8u,
+                DragoonFpLeafInlineHook<0x80400AB8u, BrawlMtx_TryTan, true, true, false, false, false, false>, true,
+                true, false, false, false);
             inlineHooks += 1u;
         }
         if (std::getenv("BRAWL_DRAGOON_NO_GAME_NATIVES") == nullptr) {
-            dragoon_hook_call(g_engine, 0x80284F2Cu,
-                              DragoonFpLeafInlineHook<0x80284F2Cu, GameNat_TryQsFromMatrix, false, true, true, true, true, true>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x8028526Cu,
-                              DragoonFpLeafInlineHook<0x8028526Cu, GameNat_TryQsSetMul, false, true, true, true, false, false>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x80284DB0u,
-                              DragoonFpLeafInlineHook<0x80284DB0u, GameNat_TryQsToMatrix, false, true, true, true, false, true>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x8032EB5Cu,
-                              DragoonFpLeafInlineHook<0x8032EB5Cu, GameNat_TrySyncModelSpace, false, true, true, true, false, false>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x80400B48u,
-                              DragoonFpLeafInlineHook<0x80400B48u, GameNat_TryIeeeSqrt, true, true, false, false, false, false>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x80284FECu,
-                              DragoonFpLeafInlineHook<0x80284FECu, GameNat_TryQsSetInverse, false, true, true, true, false, false>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x802855F0u,
-                              DragoonFpLeafInlineHook<0x802855F0u, GameNat_TryQsMulInverseMul, false, true, true, true, false, true>,
-                              nullptr);
-            dragoon_hook_call(g_engine, 0x8003E6DCu,
-                              DragoonFpLeafInlineHook<0x8003E6DCu, GameNat_TryMtScale, false, true, true, true, false, false, true>,
-                              nullptr);
+            installFpLeafHook(
+                0x80284F2Cu,
+                DragoonFpLeafInlineHook<0x80284F2Cu, GameNat_TryQsFromMatrix, false, true, true, true, true, true>,
+                false, true, true, true, true);
+            installFpLeafHook(
+                0x8028526Cu,
+                DragoonFpLeafInlineHook<0x8028526Cu, GameNat_TryQsSetMul, false, true, true, true, false, false>, false,
+                true, true, false, false);
+            installFpLeafHook(
+                0x80284DB0u,
+                DragoonFpLeafInlineHook<0x80284DB0u, GameNat_TryQsToMatrix, false, true, true, true, false, true>,
+                false, true, true, false, true);
+            installFpLeafHook(
+                0x8032EB5Cu,
+                DragoonFpLeafInlineHook<0x8032EB5Cu, GameNat_TrySyncModelSpace, false, true, true, true, false, false>,
+                false, true, true, false, false);
+            installFpLeafHook(
+                0x80400B48u,
+                DragoonFpLeafInlineHook<0x80400B48u, GameNat_TryIeeeSqrt, true, true, false, false, false, false>, true,
+                true, false, false, false);
+            installFpLeafHook(
+                0x80284FECu,
+                DragoonFpLeafInlineHook<0x80284FECu, GameNat_TryQsSetInverse, false, true, true, true, false, false>,
+                false, true, true, false, false);
+            installFpLeafHook(
+                0x802855F0u,
+                DragoonFpLeafInlineHook<0x802855F0u, GameNat_TryQsMulInverseMul, false, true, true, true, false, true>,
+                false, true, true, false, true);
+            installFpLeafHook(
+                0x8003E6DCu,
+                DragoonFpLeafInlineHook<0x8003E6DCu, GameNat_TryMtScale, false, true, true, true, false, false, true>,
+                false, true, true, false, false, true);
             inlineHooks += 8u;
         }
     }
